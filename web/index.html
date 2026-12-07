@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WUSTSwitch · 模型网关</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/panel.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="identity"><span class="brand-mark" aria-hidden="true">W</span><strong>WUSTSwitch</strong></div>
+    <div id="status" class="status" role="status"><span></span>等待连接</div>
+  </header>
+  <main>
+    <section class="hero">
+      <div>
+        <span class="caption">WUST HIAGENT</span>
+        <h1>模型网关</h1>
+        <p>查看校园模型、管理学校会话，并通过 OpenAI、Anthropic 或 Gemini 接口调用模型。</p>
+      </div>
+      <div class="hero-address"><label>网关地址</label><code id="address"></code></div>
+    </section>
+
+    <div class="layout">
+      <div class="column">
+        <section class="card catalog">
+          <div class="section-head">
+            <div><h2>可用模型</h2><p id="catalog-info">连接后读取上游模型清单</p></div>
+            <button class="secondary" id="refresh" type="button" disabled>刷新列表</button>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th>模型</th><th>登记上下文</th><th>最大输出</th></tr></thead>
+              <tbody id="models"><tr><td colspan="3" class="placeholder">输入网关密钥后加载模型</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card API">
+          <div class="section-head">
+            <div><h2>API 接入</h2><p>选择客户端使用的协议并复制接口地址。</p></div>
+          </div>
+          <div class="protocols" role="group" aria-label="API 协议">
+            <button class="secondary" data-format="openai" aria-pressed="true">OpenAI</button>
+            <button class="secondary" data-format="anthropic" aria-pressed="false">Anthropic</button>
+            <button class="secondary" data-format="gemini" aria-pressed="false">Gemini</button>
+          </div>
+          <div class="endpoint"><code id="endpoint"></code><button id="copy" class="secondary" type="button">复制</button></div>
+          <p class="endpoint-note" id="method"></p>
+        </section>
+
+      </div>
+      <div class="column">
+        <section class="card connection">
+          <h2>连接管理</h2>
+          <form id="connect">
+            <label for="key">网关 API 密钥</label>
+            <div class="form-row">
+              <input id="key" type="password" autocomplete="off" required placeholder="ws_…" spellcheck="false">
+              <button type="submit">连接</button>
+            </div>
+          </form>
+          <div id="school" class="school">
+            <div class="label-row"><span>学校会话</span><span id="school-state">待连接</span></div>
+            <div class="actions">
+              <button id="login" class="secondary" type="button" disabled>学校登录</button>
+              <button id="passkey" class="secondary" type="button" disabled>登记通行密钥</button>
+            </div>
+            <p id="credential" hidden>通行密钥名称 <code id="passkey-name"></code></p>
+          </div>
+          <p id="feedback" class="feedback" aria-live="polite"></p>
+        </section>
+
+        <section class="card tester">
+          <div class="section-head"><div><h2>快速试用</h2><p>通过上方选中的协议发送请求。</p></div></div>
+          <form id="test">
+            <label for="test-model">模型</label>
+            <select id="test-model" required disabled><option value="">请选择模型</option></select>
+            <label for="prompt">输入</label>
+            <textarea id="prompt" rows="3" placeholder="例如：用一句话介绍武汉科技大学" required></textarea>
+            <button id="send" type="submit" disabled>发送测试</button>
+          </form>
+          <pre id="output" aria-live="polite" hidden></pre>
+        </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

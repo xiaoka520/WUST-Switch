@@ -1,0 +1,199 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { errorBody, HttpError, modelList, normalize, output } from './protocol.js';
+
+const pages = new Map([
+  ['/', ['index.html', 'text/html']],
+  ['/style.css', ['style.css', 'text/css']],
+  ['/panel.js', ['panel.js', 'text/javascript']]
+]);
+
+function json(response, status, body) {
+  response.writeHead(status, {'Content-Type': 'application/json; charset=utf-8'});
+  response.end(JSON.stringify(body));
+}
+
+function hash(value) {
+  return createHash('sha256').update(value).digest();
+}
+
+async function readBody(request) {
+  if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+    throw new HttpError(400, '请求体须为 application/json');
+  }
+  const limit = 8 * 1024 * 1024;
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of request.iterator({destroyOnReturn: false})) {
+    bytes += chunk.length;
+    if (bytes > limit) {
+      request.resume();
+      throw new HttpError(413, '请求体超过 8 MiB');
+    }
+    chunks.push(chunk);
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+  catch { throw new HttpError(400, 'JSON 请求体无效'); }
+}
+
+function formatFor(path, headers) {
+  if (path.startsWith('/v1beta/')) return 'gemini';
+  if (path.startsWith('/anthropic/') || path === '/v1/messages' || headers['anthropic-version']) return 'anthropic';
+  return 'openai';
+}
+
+async function* withStops(events, stops) {
+  if (!stops?.length) {
+    yield* events;
+    return;
+  }
+  const window = Math.max(...stops.map(stop => stop.length)) - 1;
+  let pending = '';
+  let stopSequence;
+  for await (const event of events) {
+    if (event.text && !stopSequence) {
+      pending += event.text;
+      const first = stops.map(stop => ({stop, at: pending.indexOf(stop)}))
+        .filter(match => match.at >= 0).sort((a, b) => a.at - b.at)[0];
+      if (first) {
+        if (first.at) yield {text: pending.slice(0, first.at)};
+        pending = '';
+        stopSequence = first.stop;
+      } else if (pending.length > window) {
+        let end = pending.length - window;
+        const previous = pending.charCodeAt(end - 1);
+        if (previous >= 0xd800 && previous <= 0xdbff) end--;
+        if (end) yield {text: pending.slice(0, end)};
+        pending = pending.slice(end);
+      }
+    }
+    if (event.finish) {
+      if (pending) yield {text: pending};
+      yield stopSequence ? {...event, finish: 'stop_sequence', stopSequence} : event;
+    }
+  }
+}
+
+function safeURL(request) {
+  const host = request.headers.host ?? '';
+  if (!/^(?:localhost|127\.0\.0\.1)(?::[0-9]+)?$/.test(host)) throw new HttpError(403, '请从本机打开网关');
+  const base = new URL('http://' + host);
+  if (request.headers.origin && request.headers.origin !== base.origin) throw new HttpError(403, '跨站请求已拒绝');
+  if (!request.url?.startsWith('/') || request.url.startsWith('//')) throw new HttpError(400, '无效请求地址');
+  const url = new URL(request.url, base);
+  if (url.origin !== base.origin) throw new HttpError(400, '无效请求地址');
+  return url;
+}
+
+async function writeFrame(response, frame, signal) {
+  const data = typeof frame.data === 'string' ? frame.data : JSON.stringify(frame.data);
+  const contents = (frame.name ? 'event: ' + frame.name + '\n' : '') + 'data: ' + data + '\n\n';
+  if (!response.write(contents)) await once(response, 'drain', {signal});
+}
+
+function formatError(response, format, status, message) {
+  if (!response.headersSent) return json(response, status, errorBody(format, status, message));
+  if (response.destroyed) return;
+  const event = format === 'anthropic' ? 'event: error\n' : '';
+  response.end(event + 'data: ' + JSON.stringify(errorBody(format, status, message)) + '\n\n');
+}
+
+export function gateway({agent, browser, key, label}) {
+  const expected = hash(key);
+  return createServer(async (request, response) => {
+    let format = 'openai';
+    const controller = new AbortController();
+    response.on('close', () => { if (!response.writableFinished) controller.abort(); });
+    const signal = controller.signal;
+    response.setHeader('Cache-Control', 'no-store');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.setHeader('Referrer-Policy', 'no-referrer');
+    response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+    try {
+      const url = safeURL(request);
+      const path = url.pathname;
+      const method = request.method;
+      format = formatFor(path, request.headers);
+      if (method === 'GET' && pages.has(path)) {
+        const [file, type] = pages.get(path);
+        const body = await readFile(new URL('../web/' + file, import.meta.url));
+        response.writeHead(200, {'Content-Type': type + '; charset=utf-8'});
+        response.end(body);
+        return;
+      }
+
+      const supplied = request.headers.authorization?.match(/^Bearer (.+)$/i)?.[1] ??
+        request.headers['x-api-key'] ?? request.headers['x-goog-api-key'] ?? (format === 'gemini' ? url.searchParams.get('key') : null);
+      if (typeof supplied !== 'string' || !timingSafeEqual(hash(supplied), expected)) throw new HttpError(401, '网关 API 密钥无效');
+
+      if (method === 'GET' && path === '/admin/status') {
+        return json(response, 200, {mode: browser ? 'hiagent' : 'demo', state: browser?.status ?? 'ready',
+          passkeyLabel: browser ? label : null, checkedAt: agent.checkedAt ?? null});
+      }
+      if (method === 'POST' && ['/admin/login', '/admin/passkey', '/admin/refresh'].includes(path)) {
+        await readBody(request);
+        if (!browser) throw new HttpError(400, '演示模式使用本地模型');
+        if (path === '/admin/login') return json(response, 200, await browser.open());
+        if (path === '/admin/passkey') {
+          await browser.enroll();
+          return json(response, 200, {label});
+        }
+        const models = await agent.models({fresh: true, signal});
+        return json(response, 200, {models});
+      }
+      if (method === 'GET' && path === '/admin/models') {
+        return json(response, 200, {models: await agent.models({signal})});
+      }
+      if (method === 'GET' && ['/v1/models', '/openai/v1/models', '/anthropic/v1/models', '/v1beta/models'].includes(path)) {
+        return json(response, 200, modelList(format, await agent.models({signal})));
+      }
+
+      let match;
+      const chat = ['/v1/chat/completions', '/openai/v1/chat/completions', '/v1/messages', '/anthropic/v1/messages'].includes(path);
+      if (method === 'POST' && (chat || (match = /^\/v1beta\/models\/([^/:]+):(generateContent|streamGenerateContent)$/.exec(path)))) {
+        let routeModel;
+        try { routeModel = match ? decodeURIComponent(match[1]) : undefined; }
+        catch { throw new HttpError(400, '模型标识格式无效'); }
+        const routeStream = match?.[2] === 'streamGenerateContent';
+        const input = normalize(format, await readBody(request), routeModel, routeStream);
+        const result = output(format, input.model);
+        const source = await agent.generate(input, signal);
+        const iterator = withStops(source, input.stop)[Symbol.asyncIterator]();
+        try {
+          let next = await iterator.next();
+          if (next.done) throw new HttpError(502, '模型未返回数据');
+          if (input.stream) {
+            response.writeHead(200, {'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no'});
+            for (const frame of result.start(next.value.usage)) await writeFrame(response, frame, signal);
+          }
+          let combined = '';
+          for (; !next.done; next = await iterator.next()) {
+            const event = next.value;
+            if (event.text) {
+              if (input.stream) await writeFrame(response, result.text(event.text), signal);
+              else combined += event.text;
+            }
+            if (event.finish) {
+              if (!input.stream) return json(response, 200, result.result(combined, event.finish, event.usage, event.stopSequence));
+              for (const frame of result.end(event.finish, event.usage, input.includeUsage, event.stopSequence)) {
+                await writeFrame(response, frame, signal);
+              }
+              response.end();
+              return;
+            }
+          }
+          throw new HttpError(502, '模型响应未完整结束');
+        } finally {
+          await iterator.return();
+        }
+      }
+      throw new HttpError(404, '此网关未提供该端点');
+    } catch (error) {
+      if (signal.aborted || response.destroyed) return;
+      const status = error instanceof HttpError ? error.status : 502;
+      formatError(response, format, status, error instanceof HttpError ? error.message : '模型网关暂不可用');
+    }
+  });
+}
