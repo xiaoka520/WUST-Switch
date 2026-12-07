@@ -1,9 +1,8 @@
 **
 !Dockerfile
 !package.json
+!package-lock.json
 !src/
 !src/**
 !web/
 !web/**
-!docker/
-!docker/entrypoint.sh

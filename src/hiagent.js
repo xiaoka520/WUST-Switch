@@ -41,13 +41,13 @@ function usageOf(value) {
 }
 
 export class HiAgent {
-  constructor(browser) {
-    this.browser = browser;
+  constructor(session) {
+    this.session = session;
   }
 
   async #rpc(action, payload, signal, stream = false) {
     const path = '/api/' + (stream ? 'bypass/' : '') + 'aigw?Action=' + action + '&Version=2023-08-01&Region=cn-north-1';
-    const response = await this.browser.request(path, payload, {signal, stream, retryOnRenewal: /^(List|Get)/.test(action)});
+    const response = await this.session.request(path, payload, {signal, stream, retryOnRenewal: /^(List|Get)/.test(action)});
     if (stream && response?.[Symbol.asyncIterator]) return response;
     if (response?.ResponseMetadata?.Error || response?.Result?.BaseResp?.StatusCode) {
       throw new HttpError(502, 'HiAgent 未能完成 ' + action);
@@ -102,7 +102,7 @@ export class HiAgent {
     const content = conversation.length === 1 ? last.content :
       '先前会话记录（JSON，按时间顺序）：\n' + JSON.stringify(conversation.slice(0, -1)) + '\n\n当前用户消息：\n' + last.content;
 
-    const WorkspaceID = await this.browser.workspace();
+    const WorkspaceID = await this.session.workspace();
     abort(signal);
     const created = await this.#rpc('CreateConversation', {WorkspaceID, ConversationName: 'WUSTSwitch',
       Models: [{ModelServiceID: model.serviceId, ModelName: model.name, PublishSourceType: model.source}]}, signal);
@@ -154,10 +154,10 @@ export class HiAgent {
   }
 
   async check() {
-    if (this.browser.status === 'stopped') return;
+    if (this.session.status === 'stopped') return;
     try { await this.models({fresh: true}); }
     catch (error) {
-      if (error.status === 503 && this.browser.status !== 'verification') await this.browser.renew().catch(() => {});
+      if (error.status === 503 && this.session.status !== 'verification') await this.session.renew().catch(() => {});
     }
   }
 }

@@ -43,7 +43,7 @@ function browserFixture() {
 
 test('HiAgent 网关通过三种协议处理模型目录、文本和 SSE', async t => {
   const browser = browserFixture();
-  const server = gateway({agent: new HiAgent(browser), browser, key, label: 'WS ABC234'});
+  const server = gateway({agent: new HiAgent(browser), schoolSession: browser, key, label: 'WS ABC234'});
   t.after(() => { server.closeAllConnections(); server.close(); });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');

@@ -1,0 +1,445 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { parse } from 'parse5';
+import { HttpError } from './protocol.js';
+import { ajax, attributes, casForm, cookie, encryptCAS, fetchSchool, hiagent, market, newJar, nodes,
+  postForm, readJSON, school, trust, trustedURL } from './school-http.js';
+import { assertPasskey, createPasskey } from './school-passkey.js';
+import { verifySchoolSlider } from './school-slider.js';
+
+const loginPath = '/authserver/login';
+const reauthPath = '/authserver/reAuthCheck/reAuthLoginView.do';
+const personal = school + '/personalInfo/personCenter/index.html';
+const modelsURL = hiagent + '/api/aigw?Action=ListModelByPublic&Version=2023-08-01&Region=cn-north-1';
+const modes = {'3': '短信验证码', '4': '企业微信验证码', '10': '安全令牌 OTP'};
+const codeNames = {'3': 'reAuthDynamicCodeType', '4': 'reAuthWChatDynamicCodeType'};
+
+export async function readPrivate(file) {
+  try { return JSON.parse(await readFile(file, 'utf8')); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
+export async function savePrivate(file, data) {
+  const temporary = file + '.' + randomUUID();
+  try {
+    await writeFile(temporary, JSON.stringify(data), {mode: 0o600, flag: 'wx'});
+    await rename(temporary, file);
+  } finally { await unlink(temporary).catch(() => {}); }
+}
+
+function findJsonValue(script, key) {
+  const found = script.match(new RegExp('"' + key + '"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*"|true|false|[0-9]+)'))?.[1];
+  if (!found) return undefined;
+  try { return String(JSON.parse(found)); } catch { return undefined; }
+}
+
+function requireText(value, limit = 128) {
+  if (typeof value !== 'string' || !value.trim() || value.length > limit) throw new HttpError(400, '请填写有效的输入');
+  return value;
+}
+
+function casService(value) {
+  const service = trustedURL(value);
+  if (!(service.origin === trust && service.pathname === '/passport/v1/auth/cas') && service.origin !== hiagent) {
+    throw new HttpError(502, '学校返回的 CAS 服务与 HiAgent 不对应');
+  }
+  return service;
+}
+
+export class SchoolSession {
+  jar = newJar();
+  status = 'stopped';
+  #pending;
+  #registration;
+  #working;
+  #workspace;
+  #trustedSession = false;
+  #renewal;
+  #lastRenewal = 0;
+  #credential;
+
+  constructor(directory, label) {
+    this.label = label;
+    this.cookieFile = join(directory, 'school-session.json');
+    this.passkeyFile = join(directory, 'school-passkey.json');
+    this.ready = this.#restore();
+  }
+
+  async #restore() {
+    const saved = await readPrivate(this.cookieFile);
+    if (saved) {
+      this.jar = newJar(saved.cookies);
+      this.#trustedSession = true;
+      this.#workspace = saved.workspace;
+      this.status = 'restoring';
+    }
+    this.#credential = await readPrivate(this.passkeyFile);
+  }
+
+  async publicState() {
+    await this.ready;
+    return {state: this.status, passkeyRegistered: Boolean(this.#credential?.binding),
+      verification: this.#pending?.reauth && this.#publicMFA(this.#pending.reauth)};
+  }
+
+  #publicMFA(mfa) {
+    return {methods: mfa.methods.map(id => ({id, name: modes[id]})), selected: mfa.method};
+  }
+
+  async #exclusive(work) {
+    await this.ready;
+    if (this.#renewal) await this.#renewal;
+    if (this.#working) throw new HttpError(409, '学校认证正在处理，请稍后重试');
+    const operation = work();
+    this.#working = operation;
+    try { return await operation; } finally { this.#working = undefined; }
+  }
+
+  async #cas(jar) {
+    let landing = await fetchSchool(jar, market, {follow: true});
+    let url = new URL(landing.url);
+    if (url.origin === trust) {
+      await landing.body?.cancel();
+      const config = await fetchSchool(jar, trust + '/passport/v1/public/authConfig?clientType=SDPBrowserClient&platform=Mac&lang=zh-CN&mod=1',
+        {headers: ajax(url)});
+      const data = (await readJSON(config)).data;
+      const candidates = [...(Array.isArray(data?.firstAuth) ? data.firstAuth : []),
+        ...(Array.isArray(data?.authServerInfoList) ? data.authServerInfoList.map(item => item.loginUrl) : [])];
+      let cas;
+      for (const item of candidates) {
+        if (typeof item !== 'string' || !item.includes('/casLogin?')) continue;
+        const candidate = trustedURL(item, trust);
+        if (candidate.origin === trust && candidate.pathname === '/passport/v1/public/casLogin') { cas = candidate; break; }
+      }
+      if (!cas) throw new HttpError(502, '学校 aTrust 未提供 CAS 登录入口');
+      await fetchSchool(jar, trust + '/passport/v1/public/authConfig?clientType=SDPBrowserClient&platform=Mac&lang=zh-CN&needTicket=1',
+        {headers: ajax(url)}).then(result => result.body?.cancel());
+      landing = await fetchSchool(jar, cas, {follow: true, headers: {Referer: url.href}});
+      url = new URL(landing.url);
+    }
+    if (url.origin === school && url.pathname === loginPath) {
+      casService(url.searchParams.get('service'));
+      const fingerprint = await cookie(jar, school + '/authserver/bfp/info', 'MULTIFACTOR_BROWSER_FINGERPRINT');
+      if (!fingerprint) {
+        const bfp = await fetchSchool(jar, school + '/authserver/bfp/info?bfp=' + randomBytes(16).toString('hex'),
+          {headers: ajax(url)});
+        await bfp.body?.cancel();
+      }
+      return {jar, url, html: await landing.text()};
+    }
+    return {jar, url, html: await landing.text()};
+  }
+
+  async #mfa(pending, html, url) {
+    const doc = parse(html);
+    const elements = Array.from(nodes(doc));
+    const script = elements.filter(item => item.tagName === 'script').flatMap(item => item.childNodes ?? [])
+      .map(item => item.value ?? '').find(value => value.includes('reAuthParams')) ?? '';
+    const user = findJsonValue(script, 'reAuthUserId');
+    const service = casService(findJsonValue(script, 'service') ?? url.searchParams.get('service'));
+    if (service.href !== casService(pending.url.searchParams.get('service')).href) {
+      throw new HttpError(502, '二次验证返回了不同的 CAS 服务');
+    }
+    const method = findJsonValue(script, 'reAuthType');
+    const methods = [...new Set([method, ...elements.map(attributes).map(item =>
+      item['data-type'] ?? (item.class?.includes('reauth-tab-more-item') && item.id))])].filter(id => Object.hasOwn(modes, id));
+    if (!user || !methods.length) throw new HttpError(502, '学校要求目前无法处理的二次验证');
+    const mfa = {user, service, url, method, methods,
+      multifactor: findJsonValue(script, 'isMultifactor') ?? url.searchParams.get('isMultifactor') ?? 'false'};
+    pending.reauth = mfa;
+    this.#pending = pending;
+    this.status = 'verification';
+    return {state: 'verification', verification: this.#publicMFA(mfa)};
+  }
+
+  async #land(pending, response) {
+    const url = new URL(response.url);
+    if (url.origin === school && url.pathname === reauthPath) return this.#mfa(pending, await response.text(), url);
+    if (url.origin === school && url.pathname === loginPath) {
+      await response.body?.cancel();
+      this.#pending = undefined;
+      throw new HttpError(401, '学校未接受登录，请核对账号、密码或通行密钥后重试');
+    }
+    await response.body?.cancel();
+    return this.#activate(pending);
+  }
+
+  async #activate(pending) {
+    const landing = await fetchSchool(pending.jar, market, {follow: true});
+    const url = new URL(landing.url);
+    await landing.body?.cancel();
+    if (url.origin !== hiagent || !landing.ok) throw new HttpError(503, '学校已返回，但 HiAgent 会话尚未建立');
+    const probe = await this.#hiagent(pending.jar, modelsURL,
+      {Filter: {Types: ['text-generation'], IsPublished: true}, ListOpt: {PageNumber: 1, PageSize: 1}});
+    if (!probe.ok || !(await readJSON(probe)).Result) throw new HttpError(503, 'HiAgent 尚未确认学校会话');
+    await savePrivate(this.cookieFile, {cookies: pending.jar.serializeSync()});
+    this.jar = pending.jar;
+    this.#trustedSession = true;
+    this.#workspace = undefined;
+    this.#pending = undefined;
+    this.#registration = undefined;
+    this.status = 'ready';
+    return {state: this.status};
+  }
+
+  async startLogin() {
+    return this.#exclusive(async () => {
+      // Try a separate jar so a failed sign-in cannot replace a working session.
+      this.#pending = undefined;
+      const pending = await this.#cas(newJar());
+      if (pending.url.origin !== school || pending.url.pathname !== loginPath) {
+        throw new HttpError(502, '学校未返回统一认证表单');
+      }
+      pending.form = casForm(pending.html, pending.url, 'password');
+      pending.expires = Date.now() + 300_000;
+      this.#pending = pending;
+      if (this.status !== 'ready') this.status = 'password';
+      return {state: 'password'};
+    });
+  }
+
+  async password(input, signal) {
+    return this.#exclusive(async () => {
+      const pending = this.#pending;
+      if (!pending?.form || pending.expires < Date.now()) {
+        throw new HttpError(400, '学校登录已失效，请重新准备');
+      }
+      const username = requireText(input?.username);
+      const password = requireText(input?.password, 4096);
+      await verifySchoolSlider(pending.jar, pending.url, signal);
+      const body = {...pending.form.fields, username, password: encryptCAS(password, pending.form.salt), captcha: ''};
+      return this.#land(pending, await postForm(pending.jar, pending.url, body, {follow: true, signal}));
+    });
+  }
+
+  async #mfaMethod(pending, method) {
+    const mfa = pending?.reauth;
+    if (!mfa?.methods.includes(method)) throw new HttpError(400, '学校未提供该验证选项');
+    if (mfa.method !== method) {
+      const switched = await postForm(pending.jar, school + '/authserver/reAuthCheck/changeReAuthType.do',
+        {isMultifactor: mfa.multifactor, reAuthType: method, service: mfa.service.href}, {referer: mfa.url, xhr: true});
+      if (String((await readJSON(switched)).code) !== '1') throw new HttpError(400, '学校未切换二次验证方式');
+      mfa.method = method;
+    }
+    return mfa;
+  }
+
+  async sendCode({method} = {}) {
+    return this.#exclusive(async () => {
+      const pending = this.#pending;
+      const mfa = await this.#mfaMethod(pending, method);
+      if (!codeNames[method]) return {state: 'verification', verification: this.#publicMFA(mfa)};
+      const response = await postForm(pending.jar, school + '/authserver/dynamicCode/getDynamicCodeByReauth.do',
+        {userName: mfa.user, authCodeTypeName: codeNames[method]}, {referer: mfa.url, xhr: true});
+      const result = await readJSON(response);
+      if (!['success', 'wechat_success', 'other_success', 'code_time_fail'].includes(result.res)) throw new HttpError(400, '学校未发送验证码');
+      return {state: 'verification', retryAfter: result.codeTime, verification: this.#publicMFA(mfa)};
+    });
+  }
+
+  async verifyCode({method, code} = {}) {
+    return this.#exclusive(async () => {
+      if (typeof code !== 'string' || !/^\d{4,12}$/.test(code)) throw new HttpError(400, '请输入学校验证码');
+      const pending = this.#pending;
+      const mfa = await this.#mfaMethod(pending, method);
+      const result = await postForm(pending.jar, school + '/authserver/reAuthCheck/reAuthSubmit.do', {
+        service: mfa.service.href, reAuthType: method, isMultifactor: mfa.multifactor, password: '', uuid: '', answer1: '', answer2: '',
+        dynamicCode: method === '10' ? '' : code, otpCode: method === '10' ? code : ''
+      }, {referer: mfa.url, xhr: true});
+      const answer = (await readJSON(result)).code;
+      if (!answer || ['reAuth_failed', 'reAuth_unauthorized'].includes(answer)) throw new HttpError(400, '学校未接受验证码');
+      const url = new URL(loginPath, school);
+      url.searchParams.set('service', mfa.service.href);
+      return this.#land(pending, await fetchSchool(pending.jar, url, {follow: true}));
+    });
+  }
+
+  async #hiagent(jar, url, payload, {signal, stream = false} = {}) {
+    const token = await cookie(jar, url, 'x-csrf-token');
+    return fetchSchool(jar, url, {method: 'POST', signal, timeout: stream ? 120_000 : 30_000,
+      headers: {'Content-Type': 'application/json', Origin: hiagent, Referer: market,
+        Accept: stream ? 'text/event-stream' : 'application/json', ...(token ? {'x-csrf-token': token} : {})},
+      body: JSON.stringify(payload)});
+  }
+
+  async #ensure() {
+    await this.ready;
+    if (this.status === 'ready') return;
+    if (this.status === 'restoring') { await this.renew(); }
+    if (this.status !== 'ready') throw new HttpError(503, '请先在网关面板登录学校');
+  }
+
+  async request(path, payload, {signal, stream, retryOnRenewal} = {}) {
+    await this.#ensure();
+    const url = trustedURL(path, hiagent);
+    if (url.origin !== hiagent || !url.pathname.startsWith('/api/')) throw new HttpError(400, 'HiAgent 地址错误');
+    let response = await this.#hiagent(this.jar, url, payload, {signal, stream});
+    if ([301, 302, 401, 403].includes(response.status) || response.headers.get('content-type')?.includes('text/html')) {
+      await response.body?.cancel();
+      this.status = 'restoring';
+      const renewed = await this.renew();
+      if (!renewed || !retryOnRenewal) throw new HttpError(503, '学校会话需要续期，请检查面板');
+      response = await this.#hiagent(this.jar, url, payload, {signal, stream});
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new HttpError(response.status === 429 ? 429 : 502, 'HiAgent 拒绝模型请求');
+    }
+    if (stream && response.headers.get('content-type')?.includes('text/event-stream') && response.body) {
+      return response.body.pipeThrough(new TextDecoderStream());
+    }
+    return readJSON(response);
+  }
+
+  async renew() {
+    if (this.#renewal) return this.#renewal;
+    if (!this.#trustedSession || this.#working || this.#pending || Date.now() - this.#lastRenewal < 30_000) return false;
+    this.#lastRenewal = Date.now();
+    this.#renewal = (async () => {
+      try {
+        const pending = await this.#cas(newJar(this.jar.serializeSync()));
+        if (pending.url.origin === hiagent) {
+          await this.#activate(pending);
+          return true;
+        }
+      } catch {}
+      this.status = this.#credential?.binding ? 'passkey' : 'stopped';
+      return false;
+    })().finally(() => { this.#renewal = undefined; });
+    return this.#renewal;
+  }
+
+  async workspace() {
+    await this.#ensure();
+    if (process.env.WS_WORKSPACE_ID) return process.env.WS_WORKSPACE_ID;
+    if (this.#workspace) return this.#workspace;
+    const url = hiagent + '/api/iam?Action=GetSelfInfo&Version=2024-12-25';
+    const response = await this.#hiagent(this.jar, url, {});
+    const result = (await readJSON(response)).Result;
+    const user = result?.UserInfo ?? result?.User ?? result;
+    const id = user?.UserID ?? user?.UserId ?? user?.ID;
+    if (typeof id === 'string' && /^[A-Za-z0-9_-]{5,100}$/.test(id)) {
+      this.#workspace = 'personal-' + id;
+      return this.#workspace;
+    }
+    throw new HttpError(503, '未识别到 HiAgent 个人空间。可用 WS_WORKSPACE_ID 指定空间。');
+  }
+
+  async #personal(path, {fields, get = false} = {}) {
+    const url = new URL('/personalInfo' + path, school);
+    if (get) url.searchParams.set('t', String(Math.floor(Date.now() / 1000)));
+    const xsrf = await cookie(this.jar, url.href, 'XSRF-TOKEN');
+    const referer = await cookie(this.jar, url.href, 'REFERERCE_TOKEN');
+    const response = await fetchSchool(this.jar, url, {method: get ? 'GET' : 'POST',
+      headers: {...ajax(personal), ...(xsrf ? {'X-XSRF-TOKEN': xsrf} : {}),
+        ...(referer ? {refererToken: referer} : {}), ...(!get ? {Origin: school, 'Content-Type': 'application/json'} : {})},
+      body: get ? undefined : JSON.stringify({...fields, n: String(Math.random())})});
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new HttpError(502, '学校个人中心未接受请求');
+    }
+    return readJSON(response);
+  }
+
+  async #personalOK(path, options) {
+    const data = await this.#personal(path, options);
+    if (String(data.code) !== '0') throw new HttpError(400, '学校个人中心未接受通行密钥操作');
+    return data.datas;
+  }
+
+  async preparePasskey() {
+    await this.#ensure();
+    return this.#exclusive(async () => {
+      if (this.#credential?.binding) throw new HttpError(409, '此网关已登记学校通行密钥');
+      if (this.#credential?.uncertain) throw new HttpError(409, '上次登记未返回结果，请先核对学校设备记录');
+      const page = await fetchSchool(this.jar, personal, {follow: true});
+      await page.body?.cancel();
+      if (new URL(page.url).pathname !== '/personalInfo/personCenter/index.html') throw new HttpError(503, '学校个人中心需要重新认证');
+      await this.#personalOK('/common/getUserConf');
+      const necessity = await this.#personal('/common/isUserRecheckNecessary', {get: true});
+      const code = String(necessity.code);
+      if (code === '0') {
+        this.#registration = {verified: true, methods: []};
+      } else if (code === '2106010002') {
+        const approach = await this.#personalOK('/common/recheckApproach');
+        const methods = (approach?.approachName ?? '').split(',').map(item => item.trim())
+          .filter(item => ['phone', 'email', 'otp'].includes(item));
+        if (!methods.length) throw new HttpError(400, '学校未提供短信、邮箱或 OTP 登记验证');
+        this.#registration = {verified: false, methods};
+      } else throw new HttpError(502, '个人中心没有返回可识别的登记状态');
+      return {label: this.label, methods: this.#registration.methods};
+    });
+  }
+
+  async passkeyCode({method} = {}) {
+    return this.#exclusive(async () => {
+      if (!this.#registration?.methods.includes(method) || !['phone', 'email'].includes(method)) {
+        throw new HttpError(400, '学校未提供此验证码方式');
+      }
+      const sign = await this.#personalOK('/common/getSign', {fields: {type: method === 'phone' ? '1' : '2'}});
+      await this.#personalOK(method === 'phone' ? '/common/sendReAuthPhoneDynamicCode' : '/common/sendReauthEmailCode',
+        {fields: {sign}});
+      return {sent: true};
+    });
+  }
+
+  async enroll({method, code, pin, confirm} = {}) {
+    return this.#exclusive(async () => {
+      const flow = this.#registration;
+      if (!flow || this.#credential) throw new HttpError(400, '请重新准备通行密钥登记');
+      if (pin !== confirm || typeof pin !== 'string' || pin.length < 12 || pin.length > 128) {
+        throw new HttpError(400, '请输入相同的通行密钥口令，至少 12 个字符');
+      }
+      if (!flow.verified) {
+        if (!flow.methods.includes(method) || typeof code !== 'string' || !/^\d{4,12}$/.test(code)) {
+          throw new HttpError(400, '学校需要登记验证码');
+        }
+        await this.#personalOK('/common/recheckUserInfo', {fields: {reauthType: method, captcha: code}});
+        flow.verified = true;
+      }
+      const start = (await this.#personalOK('/accountSecurity/startRegister'))?.request;
+      if (!start?.requestId) throw new HttpError(502, '学校未提供通行密钥注册挑战');
+      const {record, credential} = await createPasskey(start.publicKeyCredentialCreationOptions, pin);
+      const pending = {...record, uncertain: true};
+      await savePrivate(this.passkeyFile, pending);
+      this.#credential = pending;
+      const result = await this.#personal('/accountSecurity/finishRegister', {fields: {
+        deviceName: this.label, anonbiometricsd: null, response: JSON.stringify({requestId: start.requestId,
+          sessionToken: start.sessionToken ?? null, credential})
+      }});
+      if (String(result.code) !== '0') {
+        await unlink(this.passkeyFile);
+        this.#credential = undefined;
+        throw new HttpError(400, '学校拒绝登记通行密钥');
+      }
+      const {result: userID, anonbiometricsd: deviceID} = result.datas ?? {};
+      if (!userID || !deviceID) throw new HttpError(502, '学校没有返回完整登记结果，请在个人中心核对');
+      const saved = {...record, binding: {userID: String(userID), deviceID: String(deviceID)}};
+      await savePrivate(this.passkeyFile, saved);
+      this.#credential = saved;
+      this.#registration = undefined;
+      return {label: this.label, registered: true};
+    });
+  }
+
+  async passkeyLogin({pin} = {}) {
+    return this.#exclusive(async () => {
+      const record = this.#credential;
+      if (!record?.binding) throw new HttpError(400, '请先登录并登记学校通行密钥');
+      const pending = await this.#cas(newJar(this.jar.serializeSync()));
+      if (pending.url.origin === hiagent) return this.#activate(pending);
+      if (pending.url.origin !== school || pending.url.pathname !== loginPath) throw new HttpError(502, '学校未返回通行密钥登录表单');
+      const form = casForm(pending.html, pending.url, 'passkey');
+      const response = await fetchSchool(pending.jar, school + '/authserver/startAssertion', {method: 'POST',
+        headers: {...ajax(pending.url), 'Content-Type': 'application/json;charset=utf-8'},
+        body: JSON.stringify({userId: record.binding.userID, id: record.binding.deviceID})});
+      const challenge = (await readJSON(response)).result?.request;
+      if (!challenge?.requestId) throw new HttpError(502, '学校未返回通行密钥挑战');
+      const credential = await assertPasskey(challenge.publicKeyCredentialRequestOptions, record, pin);
+      return this.#land(pending, await postForm(pending.jar, pending.url, {...form.fields, username: record.binding.userID,
+        responseJson: JSON.stringify({requestId: challenge.requestId, sessionToken: challenge.sessionToken ?? null, credential})},
+      {follow: true}));
+    });
+  }
+}

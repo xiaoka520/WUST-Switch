@@ -2,18 +2,14 @@ services:
   wustswitch:
     build: .
     restart: unless-stopped
-    stop_grace_period: 20s
-    shm_size: 512m
+    init: true
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
-      - seccomp=./docker/chromium-seccomp.json
     ports:
       - "127.0.0.1:${WS_HOST_PORT:-8766}:8765"
-      - "127.0.0.1:${WS_DESKTOP_PORT:-6080}:6080"
     environment:
-      WS_API_KEY: "${WS_API_KEY:-}"
       WS_WORKSPACE_ID: "${WS_WORKSPACE_ID:-}"
     volumes:
       - wustswitch-data:/data
@@ -22,8 +18,7 @@ services:
         - CMD
         - node
         - -e
-        - "Promise.all(['http://127.0.0.1:8765/','http://127.0.0.1:6080/vnc.html'].map(async url => { const r = await fetch(url); if (!r.ok) throw Error(r.status); })).catch(() => process.exitCode = 1)"
-      start_period: 30s
+        - "fetch('http://127.0.0.1:8765/').then(r => { if (!r.ok) throw Error(r.status); }).catch(() => process.exitCode = 1)"
       interval: 30s
       timeout: 5s
       retries: 3

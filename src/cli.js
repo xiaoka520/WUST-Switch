@@ -1,19 +1,21 @@
 #!/usr/bin/env node
-import { randomBytes, randomInt } from 'node:crypto';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { ChromeSession } from './browser.js';
+import { createInterface } from 'node:readline/promises';
+import { Writable } from 'node:stream';
+import { SchoolSession, readPrivate, savePrivate } from './session.js';
 import { DemoAgent, HiAgent } from './hiagent.js';
 import { gateway } from './server.js';
 
 const help = `WUSTSwitch
 
   serve [--demo] [--port 8765]   启动网关和 Web UI
-  key                           显示本机网关 API 密钥
+  key                           登录后生成并显示网关 API 密钥
   status                        查看当前上游与会话状态
-  login                         打开学校登录页面
-  passkey                       打开学校个人中心并显示登记名称
+  login [--passkey | --password] 学校登录，可选择通行密钥或账密
+  passkey                       登录后登记学校通行密钥
   refresh                       向 HiAgent 刷新模型列表
   models                        列出模型及登记 token 限制
   chat --model ID [--stream] 文本   通过 OpenAI 格式试用网关
@@ -34,56 +36,158 @@ function passkeyName() {
   return 'WS ' + Array.from({length: 6}, () => alphabet[randomInt(alphabet.length)]).join('');
 }
 
+async function terminalAuth(action) {
+  let hide = false;
+  const output = new Writable({write(chunk, encoding, done) {
+    if (hide) done();
+    else process.stdout.write(chunk, encoding, done);
+  }});
+  output.isTTY = true;
+  output.columns = process.stdout.columns;
+  const terminal = createInterface({input: process.stdin, output, terminal: true});
+  async function question(prompt, secret = false) {
+    if (!secret) return (await terminal.question(prompt)).trim();
+    process.stdout.write(prompt);
+    hide = true;
+    try { return await terminal.question(''); }
+    finally { hide = false; process.stdout.write('\n'); }
+  }
+  try { return await action(question); } finally { terminal.close(); }
+}
+
+async function requestJSON(request, path, body) {
+  return (await request(path, body)).json();
+}
+
+async function chooseMethod(question, methods, selected) {
+  if (methods.length === 1) return methods[0].id;
+  console.log(methods.map(method => method.id + ' · ' + method.name).join(' / '));
+  const answer = await question('验证方式' + (selected ? ' [' + selected + ']' : '') + '：');
+  const value = answer || selected;
+  if (!methods.some(method => method.id === value)) throw new Error('学校未提供此验证方式');
+  return value;
+}
+
+async function terminalLogin(request, question, passkey) {
+  let result;
+  if (passkey) {
+    const pin = await question('通行密钥口令：', true);
+    result = await requestJSON(request, '/admin/passkey/login', {pin});
+  } else {
+    const prep = await requestJSON(request, '/admin/login', {});
+    if (prep.state !== 'password') { result = prep; }
+    else {
+      const username = await question('学校账号：');
+      const password = await question('学校密码：', true);
+      result = await requestJSON(request, '/admin/login/password', {username, password});
+    }
+  }
+  if (result.verification) {
+    const method = await chooseMethod(question, result.verification.methods, result.verification.selected);
+    if (method !== '10') await requestJSON(request, '/admin/login/code/send', {method});
+    const code = await question('学校验证码：');
+    result = await requestJSON(request, '/admin/login/code', {method, code});
+  }
+  if (result.state !== 'ready') throw new Error('学校未返回可用会话');
+  console.log('已登录。运行 key 生成网关 API 密钥。');
+}
+
+async function terminalEnroll(request, question) {
+  const result = await requestJSON(request, '/admin/passkey', {});
+  const labels = {phone: '短信验证码', email: '邮箱验证码', otp: '安全令牌 OTP'};
+  const methods = result.methods.map(id => ({id, name: labels[id]}));
+  let method, code;
+  if (methods.length) {
+    method = await chooseMethod(question, methods, methods[0].id);
+    if (method !== 'otp') await requestJSON(request, '/admin/passkey/code', {method});
+    code = await question('登记验证码：');
+  }
+  const pin = await question('通行密钥口令（至少 12 个字符）：', true);
+  const confirm = await question('确认通行密钥口令：', true);
+  const enrolled = await requestJSON(request, '/admin/passkey/finish', {method, code, pin, confirm});
+  console.log('学校通行密钥已登记 · ' + enrolled.label);
+}
+
 async function main() {
   const {values, positionals} = parseArgs({allowPositionals: true, options: {
     port: {type: 'string'}, demo: {type: 'boolean'}, stream: {type: 'boolean'},
-    model: {type: 'string'}, help: {type: 'boolean', short: 'h'}
+    model: {type: 'string'}, passkey: {type: 'boolean'}, password: {type: 'boolean'}, help: {type: 'boolean', short: 'h'}
   }});
   const [command, ...rest] = positionals;
   if (values.help || !command) return console.log(help);
   const port = Number(values.port ?? process.env.WS_PORT ?? '8765');
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('端口须在 1 至 65535 之间');
   const directory = resolve(process.env.WS_STATE_DIR || '.wustswitch');
-  const key = process.env.WS_API_KEY || persistent('api-key', () => 'ws_' + randomBytes(32).toString('base64url'), directory);
+  const adminToken = persistent('admin-token', () => randomBytes(32).toString('base64url'), directory);
   const base = 'http://127.0.0.1:' + port;
-  if (command === 'key') return console.log(key);
   if (command === 'serve') {
     const bindHost = process.env.WS_BIND_HOST ?? '127.0.0.1';
-    const browser = values.demo ? null : new ChromeSession(directory);
-    const agent = browser ? new HiAgent(browser) : new DemoAgent();
-    const label = browser ? persistent('passkey-label', passkeyName, directory) : null;
-    const server = gateway({agent, browser, key, label});
+    const label = values.demo ? null : persistent('passkey-label', passkeyName, directory);
+    const session = values.demo ? null : new SchoolSession(directory, label);
+    const agent = session ? new HiAgent(session) : new DemoAgent();
+    const file = join(directory, 'gateway-key.json');
+    // Concurrent requests share the initial read and a single key issuance.
+    let listedKey = readPrivate(file).then(saved => saved?.key);
+    const keys = {
+      async digest() {
+        const value = await listedKey;
+        return value && createHash('sha256').update(value).digest();
+      },
+      issue() {
+        listedKey = listedKey.then(async existing => {
+          if (existing) return existing;
+          const key = 'ws_' + randomBytes(32).toString('base64url');
+          await savePrivate(file, {key});
+          return key;
+        });
+        return listedKey;
+      }
+    };
+    const server = gateway({agent, schoolSession: session, keys, adminToken, label});
     server.listen(port, bindHost);
     server.on('error', error => { console.error(error.message); process.exitCode = 1; });
     server.on('listening', () => console.log('WUSTSwitch · ' + base + (values.demo ? ' · 演示模式' : ' · HiAgent')));
-    const timer = browser && setInterval(() => agent.check(), 3 * 60_000);
+    if (session) session.ready.then(() => { if (session.status === 'restoring') void session.renew(); }).catch(error => console.error(error.message));
+    const timer = session && setInterval(() => agent.check(), 3 * 60_000);
     timer?.unref();
     for (const signal of ['SIGINT', 'SIGTERM']) {
       process.once(signal, async () => {
         clearInterval(timer);
         server.close();
         server.closeAllConnections();
-        await browser?.close();
       });
     }
     return;
   }
   const request = async (path, body) => {
+    const headers = {'Content-Type': 'application/json'};
+    if (path.startsWith('/admin/')) headers['x-ws-admin'] = adminToken;
+    else {
+      const saved = await readPrivate(join(directory, 'gateway-key.json'));
+      if (!saved?.key) throw new Error('请先登录，再运行 key 生成网关 API 密钥');
+      headers.Authorization = 'Bearer ' + saved.key;
+    }
     const response = await fetch(base + path, {
       method: body === undefined ? 'GET' : 'POST',
-      headers: {Authorization: 'Bearer ' + key, 'Content-Type': 'application/json'},
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body)
     }).catch(() => { throw new Error('无法连接 WUSTSwitch，请检查网关和端口'); });
     if (!response.ok) throw new Error((await response.json()).error?.message ?? '网关请求失败');
     return response;
   };
   if (command === 'status') console.log(JSON.stringify(await (await request('/admin/status')).json(), null, 2));
-  else if (command === 'login') {
-    await request('/admin/login', {});
-    console.log('学校认证页面已打开。首次请用账密和验证码，后续可用学校登记的通行密钥。');
-  } else if (command === 'passkey') {
-    const result = await (await request('/admin/passkey', {})).json();
-    console.log('学校个人中心已打开。登记时将设备名称设为 ' + result.label);
+  else if (command === 'key') {
+    console.log((await (await request('/admin/key', {})).json()).key);
+  } else if (command === 'login' || command === 'passkey') {
+    if (values.passkey && values.password) throw new Error('请选择一种学校登录方式');
+    const state = await requestJSON(request, '/admin/status');
+    if (command === 'passkey' && state.state !== 'ready') throw new Error('请先登录学校');
+    if (!process.stdin.isTTY || !process.stdout.isTTY) {
+      console.log(command === 'login' ? '在面板完成学校登录：' + base : '在面板登记学校通行密钥：' + base);
+    } else if (command === 'login') {
+      if (state.state === 'ready') console.log('学校会话可用。运行 key 生成网关 API 密钥。');
+      else await terminalAuth(question => terminalLogin(request, question, !values.password && (values.passkey || state.passkeyRegistered)));
+    } else await terminalAuth(question => terminalEnroll(request, question));
   } else if (['models', 'refresh'].includes(command)) {
     const response = command === 'refresh' ? await request('/admin/refresh', {}) : await request('/admin/models');
     const {models} = await response.json();

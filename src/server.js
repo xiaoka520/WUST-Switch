@@ -100,8 +100,10 @@ function formatError(response, format, status, message) {
   response.end(event + 'data: ' + JSON.stringify(errorBody(format, status, message)) + '\n\n');
 }
 
-export function gateway({agent, browser, key, label}) {
-  const expected = hash(key);
+export function gateway({agent, schoolSession, key, keys, adminToken, label}) {
+  const upstream = schoolSession;
+  const adminHash = adminToken && hash(adminToken);
+  const matchSecret = (value, digest) => typeof value === 'string' && digest && timingSafeEqual(hash(value), digest);
   return createServer(async (request, response) => {
     let format = 'openai';
     const controller = new AbortController();
@@ -110,7 +112,7 @@ export function gateway({agent, browser, key, label}) {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Referrer-Policy', 'no-referrer');
-    response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+    response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
     try {
       const url = safeURL(request);
       const path = url.pathname;
@@ -124,24 +126,49 @@ export function gateway({agent, browser, key, label}) {
         return;
       }
 
+      const isAdmin = path.startsWith('/admin/');
+      if (path === '/admin/bootstrap' && method === 'GET' && adminToken) {
+        if (request.headers['sec-fetch-site'] === 'cross-site') throw new HttpError(403, '跨站请求已拒绝');
+        response.setHeader('Set-Cookie', 'ws_admin=' + adminToken + '; HttpOnly; SameSite=Strict; Path=/admin');
+        return json(response, 200, {});
+      }
       const supplied = request.headers.authorization?.match(/^Bearer (.+)$/i)?.[1] ??
         request.headers['x-api-key'] ?? request.headers['x-goog-api-key'] ?? (format === 'gemini' ? url.searchParams.get('key') : null);
-      if (typeof supplied !== 'string' || !timingSafeEqual(hash(supplied), expected)) throw new HttpError(401, '网关 API 密钥无效');
+      const expected = keys ? await keys.digest() : key && hash(key);
+      if (isAdmin && adminHash) {
+        const cookieToken = request.headers.cookie?.split(/;\s*/).find(item => item.startsWith('ws_admin='))?.slice(9);
+        if (!matchSecret(request.headers['x-ws-admin'], adminHash) && !matchSecret(cookieToken, adminHash)) {
+          throw new HttpError(401, '请先打开网关管理面板');
+        }
+      } else if (!matchSecret(supplied, expected)) {
+        throw new HttpError(401, '网关 API 密钥无效');
+      }
 
       if (method === 'GET' && path === '/admin/status') {
-        return json(response, 200, {mode: browser ? 'hiagent' : 'demo', state: browser?.status ?? 'ready',
-          passkeyLabel: browser ? label : null, checkedAt: agent.checkedAt ?? null});
+        const current = await schoolSession?.publicState() ?? {state: upstream?.status ?? 'ready'};
+        return json(response, 200, {mode: upstream ? 'hiagent' : 'demo', ...current,
+          passkeyLabel: upstream ? label : null, apiKeyCreated: Boolean(expected), checkedAt: agent.checkedAt ?? null});
       }
-      if (method === 'POST' && ['/admin/login', '/admin/passkey', '/admin/refresh'].includes(path)) {
+      if (method === 'POST' && path === '/admin/key' && keys) {
         await readBody(request);
-        if (!browser) throw new HttpError(400, '演示模式使用本地模型');
-        if (path === '/admin/login') return json(response, 200, await browser.open());
-        if (path === '/admin/passkey') {
-          await browser.enroll();
-          return json(response, 200, {label});
-        }
+        if (schoolSession && schoolSession.status !== 'ready') await schoolSession.renew();
+        if (schoolSession && schoolSession.status !== 'ready') throw new HttpError(403, '请先登录学校，再生成网关 API 密钥');
+        return json(response, 200, {key: await keys.issue()});
+      }
+      if (method === 'POST' && path === '/admin/refresh') {
+        await readBody(request);
         const models = await agent.models({fresh: true, signal});
         return json(response, 200, {models});
+      }
+      const actions = {
+        '/admin/login': 'startLogin', '/admin/login/password': 'password', '/admin/login/code/send': 'sendCode',
+        '/admin/login/code': 'verifyCode', '/admin/passkey': 'preparePasskey', '/admin/passkey/code': 'passkeyCode',
+        '/admin/passkey/finish': 'enroll', '/admin/passkey/login': 'passkeyLogin'
+      };
+      if (method === 'POST' && Object.hasOwn(actions, path)) {
+        if (!schoolSession) throw new HttpError(400, '演示模式使用本地模型');
+        const data = await readBody(request);
+        return json(response, 200, await schoolSession[actions[path]](data, signal));
       }
       if (method === 'GET' && path === '/admin/models') {
         return json(response, 200, {models: await agent.models({signal})});

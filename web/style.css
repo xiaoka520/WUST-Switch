@@ -76,3 +76,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--bo
   main { padding-left: 14px; padding-right: 14px; } .card { padding: 16px; }
   .protocols { flex-wrap: wrap; }
 }
+
+[hidden] { display: none !important; }
+.actions { flex-wrap: wrap; }
+.key-output, #enrollment-fields, #registration-verification { display: grid; gap: 8px; margin-top: 10px; }

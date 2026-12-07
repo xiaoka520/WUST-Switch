@@ -4,61 +4,51 @@
 
 ## 启动
 
-需要 Node.js 22+。连接真实 HiAgent 时需要可见的 Google Chrome，以及可以访问学校登录和 HiAgent 的网络。无需安装 npm 依赖。
+直接运行需 Node.js 22+。Docker 只运行网关，学校认证通过服务端 HTTP 会话完成。
 
 ```sh
+npm ci
 npm start
-node src/cli.js key
 ```
 
-打开 [本机面板](http://127.0.0.1:8765/)，填入 CLI 显示的网关密钥。网关默认仅监听本机。
+打开 [本机面板](http://127.0.0.1:8765/)。点「学校登录」，输入学校账号、密码，网关会自动完成滑块校验。若学校要求二次验证，请继续输入验证码。登录成功后，可以在面板查看模型，并点击「生成网关 API 密钥」。三个模型接口均使用这个密钥。
 
-1. 点击「学校登录」打开网关的专用 Chrome。首次在学校原站输入账号、密码并完成验证码或学校的二次验证。
-2. 点击「登记通行密钥」，用面板给出的固定名称登记该浏览器或系统通行密钥，例如 `WS K7M2QX`。登记和后续确认在学校原站完成。
-3. 刷新模型列表。如果学校登录过期，网关定期检查并尝试重新打开官方入口续期。学校要求 Touch ID、系统通行密钥确认或二次验证时，在专用浏览器完成即可。学校密码和验证码只在原站输入。
+如需登记学校通行密钥，请登录后点「登记通行密钥」，完成学校要求的验证码并设置保护私钥的口令。名称为 `WS` 加六位编码。学校会话可通过现有 CAS 会话自动续期；学校要求重新认证时，用已登记的通行密钥和口令登录。
+
+### CLI
 
 ```sh
 node src/cli.js login
-node src/cli.js passkey
-node src/cli.js refresh
-node src/cli.js models
 node src/cli.js status
+node src/cli.js key
+node src/cli.js models
 node src/cli.js chat --model DeepSeek-V4.1-Flash --stream '请只回复 OK'
 ```
+
+在交互终端运行 `login` 可直接输入学校账号、密码和二次验证码。通行密钥登录用 `login --passkey`。没有交互终端时，CLI 会显示管理面板地址。只有学校会话通过校验后，`key` 才生成或显示网关 API 密钥。CLI 与面板共用同一个会话和 API 密钥。`passkey` 在交互终端引导完成学校通行密钥登记。
 
 | 环境变量 | 用途 |
 | --- | --- |
 | `WS_PORT` | 覆盖默认端口 8765 |
 | `WS_BIND_HOST` | 网关监听地址，默认 `127.0.0.1`，容器内为 `0.0.0.0` |
-| `WS_STATE_DIR` | 覆盖状态目录 `.wustswitch/`，存放专用 Chrome 资料、通行密钥名称和网关 API 密钥 |
-| `WS_CHROME` | 指定 Chrome 可执行文件路径 |
-| `WS_API_KEY` | 使用指定的网关 API 密钥，服务端和 CLI 须使用相同值 |
-| `WS_WORKSPACE_ID` | 固定 HiAgent 工作空间 ID。自动发现失败时，可从专用浏览器的「模型体验」网址 `/workspace/<ID>/experience` 或 `/personal/<ID>/experience` 获取 |
-
+| `WS_STATE_DIR` | 覆盖状态目录 `.wustswitch/` |
+| `WS_WORKSPACE_ID` | 自动发现失败时指定 HiAgent 工作空间 ID |
 
 ## Docker Compose
 
 ```sh
 docker compose up -d --build
-docker compose exec -T wustswitch node src/cli.js key
-docker compose exec -T wustswitch node src/cli.js login
-docker compose exec -T wustswitch cat /data/desktop-password
+docker compose exec wustswitch node src/cli.js login
 ```
 
-打开 [Docker 版 Web 面板](http://127.0.0.1:8766/) 和 [浏览器桌面](http://127.0.0.1:6080/vnc.html)。Web 面板使用网关 API 密钥，浏览器桌面使用单独生成的桌面密码。在桌面里完成学校登录或验证码验证，再刷新模型列表。
+打开 [Docker 版面板](http://127.0.0.1:8766/) 完成学校登录。之后在面板生成密钥，或使用 CLI：
 
 ```sh
-docker compose exec -T wustswitch node src/cli.js refresh
-docker compose exec -T wustswitch node src/cli.js status
-docker compose exec -T wustswitch node src/cli.js passkey
-docker compose exec -T wustswitch node src/cli.js chat --model DeepSeek-V4.1-Flash --stream '请只回复 OK'
+docker compose exec -T wustswitch node src/cli.js key
+docker compose exec -T wustswitch node src/cli.js models
 ```
 
-宿主机端口可用 `WS_HOST_PORT` 和 `WS_DESKTOP_PORT` 覆盖。两个端口都发布在 Docker 宿主机的回环地址。部署在远程机器时可用 SSH 转发这两个端口，例如 `ssh -L 8766:127.0.0.1:8766 -L 6080:127.0.0.1:6080 <Docker 宿主机>`。
-
-命名卷 `wustswitch-data` 保存容器浏览器会话、网关密钥、通行密钥登记名称和桌面密码。容器浏览器与本机 Chrome 使用各自的资料目录，首次运行需在容器浏览器登录。使用通行密钥需要容器内的 Chromium 能访问所选认证器，宿主机 Touch ID 和钥匙串不会自动转发。
-
-容器以非特权用户运行 Chromium，宿主机需支持非特权用户命名空间。Compose 使用 Playwright 的 [Chromium seccomp 配置](https://github.com/microsoft/playwright/blob/v1.60.0/utils/docker/seccomp_profile.json)。
+宿主端口可用 `WS_HOST_PORT` 覆盖。远程部署可用 SSH 转发宿主机回环端口，例如 `ssh -L 8766:127.0.0.1:8766 <Docker 宿主机>`。命名卷 `wustswitch-data` 保存学校会话、加密后的通行密钥和网关密钥。旧版 Chromium 登录资料不会导入，升级后请在面板登录一次。
 
 ## API
 

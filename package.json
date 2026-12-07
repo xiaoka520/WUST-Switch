@@ -3,7 +3,20 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22" },
-  "bin": { "wustswitch": "src/cli.js" },
-  "scripts": { "start": "node src/cli.js serve", "test": "node --test" }
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "wustswitch": "src/cli.js"
+  },
+  "scripts": {
+    "start": "node src/cli.js serve",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "jpeg-js": "0.4.4",
+    "parse5": "8.1.1",
+    "pngjs": "7.0.0",
+    "tough-cookie": "6.1.0"
+  }
 }

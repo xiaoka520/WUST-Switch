@@ -32,7 +32,7 @@
           <div class="table-scroll">
             <table>
               <thead><tr><th>模型</th><th>登记上下文</th><th>最大输出</th></tr></thead>
-              <tbody id="models"><tr><td colspan="3" class="placeholder">输入网关密钥后加载模型</td></tr></tbody>
+              <tbody id="models"><tr><td colspan="3" class="placeholder">学校登录后加载模型</td></tr></tbody>
             </table>
           </div>
         </section>
@@ -54,21 +54,50 @@
       <div class="column">
         <section class="card connection">
           <h2>连接管理</h2>
-          <form id="connect">
-            <label for="key">网关 API 密钥</label>
-            <div class="form-row">
-              <input id="key" type="password" autocomplete="off" required placeholder="ws_…" spellcheck="false">
-              <button type="submit">连接</button>
-            </div>
-          </form>
-          <div id="school" class="school">
-            <div class="label-row"><span>学校会话</span><span id="school-state">待连接</span></div>
-            <div class="actions">
-              <button id="login" class="secondary" type="button" disabled>学校登录</button>
-              <button id="passkey" class="secondary" type="button" disabled>登记通行密钥</button>
-            </div>
-            <p id="credential" hidden>通行密钥名称 <code id="passkey-name"></code></p>
+          <div class="label-row"><span>学校会话</span><span id="school-state">正在检查</span></div>
+          <div class="actions">
+            <button id="login" type="button" disabled>学校登录</button>
+            <button id="passkey-login" class="secondary" type="button" hidden>通行密钥登录</button>
           </div>
+          <form id="school-password" hidden>
+            <label for="username">学校账号</label>
+            <input id="username" autocomplete="username" required>
+            <label for="school-secret">学校密码</label>
+            <input id="school-secret" type="password" autocomplete="current-password" required>
+            <button id="submit-password" type="submit">登录学校</button>
+          </form>
+          <form id="mfa" hidden>
+            <label for="mfa-mode">学校二次验证</label>
+            <select id="mfa-mode"></select>
+            <div class="form-row"><input id="mfa-code" inputmode="numeric" autocomplete="one-time-code" placeholder="验证码" required>
+              <button id="send-code" class="secondary" type="button">获取验证码</button></div>
+            <button type="submit">验证并登录</button>
+          </form>
+          <form id="passkey-form" hidden>
+            <label for="pin">通行密钥口令</label>
+            <input id="pin" type="password" autocomplete="off" minlength="12" maxlength="128" required>
+            <div id="enrollment-fields" hidden>
+              <label for="pin-confirm">确认通行密钥口令</label>
+              <input id="pin-confirm" type="password" autocomplete="off">
+              <div id="registration-verification" hidden>
+                <label for="registration-mode">登记验证方式</label><select id="registration-mode"></select>
+                <div class="form-row"><input id="registration-code" inputmode="numeric" autocomplete="one-time-code" placeholder="验证码">
+                  <button class="secondary" id="registration-send" type="button">获取验证码</button></div>
+              </div>
+            </div>
+            <button id="passkey-submit" type="submit">通行密钥登录</button>
+          </form>
+          <section id="connected-actions" class="school" hidden>
+            <div class="actions">
+              <button id="generate-key" type="button">生成网关 API 密钥</button>
+              <button id="passkey" class="secondary" type="button">登记通行密钥</button>
+            </div>
+            <p id="credential" hidden>学校通行密钥名称 <code id="passkey-name"></code></p>
+            <div class="key-output" id="key-output" hidden>
+              <label for="key">网关 API 密钥</label>
+              <div class="form-row"><input id="key" type="password" readonly><button id="copy-key" type="button" class="secondary">复制密钥</button></div>
+            </div>
+          </section>
           <p id="feedback" class="feedback" aria-live="polite"></p>
         </section>
 
