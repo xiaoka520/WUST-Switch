@@ -70,6 +70,8 @@ OpenAI 和 Anthropic 设定 `"stream": true` 可使用 SSE。OpenAI 可在 `stre
 
 当前兼容范围为文本、系统提示、常规采样参数、输出长度与停止序列。停止序列由网关在输出端截断，上游用量仍按真实推理统计。工具调用、多模态与 OpenAI Responses 不在当前实现中。HiAgent 模型体验的单次调用以一条用户消息启动。网关创建独立会话，并在有历史消息时将先前用户和助手消息按顺序编码为文本。由代理创建的会话会显示在 HiAgent 的体验记录中。
 
+在 DeepSeek Harness 中用 `openai-completions` 导入，Base URL 填 API 地址加 `/v1`。网关接受 `store: false` 和可选的工具定义，返回普通文本。强制工具调用仍会报错。`reasoning_effort` 会映射到模型列出的同名等级，其余情况使用模型默认值。
+
 ### 上下文实测
 
 网页模型体验将输入计数上限写为 **16,384 token**。真实 HiAgent 对 DeepSeek-V4.1-Flash 的直接请求返回 **19,576 个输入 token** 并正常输出，证明该网页数字低于后端可处理的长度。下表是 HiAgent 模型元数据中的登记值，完整上下文窗口未逐个压测。

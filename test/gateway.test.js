@@ -30,7 +30,8 @@ function browserFixture() {
             MaxTokens: {Max: 384_000}}}}}], Total: 1},
         CreateConversation: {ConversationInfo: {ConversationID: 'conversation', ProjectList: [{SessionID: 'session'}]}},
         GetModelUserSettings: {ModelVersionConfiguration: {UserSettings: JSON.stringify([
-          {Name: 'max_tokens', Type: 'Int'}, {Name: 'system_prompt', Type: 'Text'}
+          {Name: 'max_tokens', Type: 'Int'}, {Name: 'system_prompt', Type: 'Text'},
+          {Name: 'reasoning_effort', Show: true, Value: 'low', Options: ['low:低', 'high:高']}
         ])}},
         UpdateModelUserSettings: {ConversationInfo: {}},
         BatchCreateMessages: {MessageList: [{MessageID: 'message'}]}
@@ -82,15 +83,24 @@ test('HiAgent 网关通过三种协议处理模型目录、文本和 SSE', async
   const ordinary = await (await request('/v1/chat/completions', {...input, max_completion_tokens: 32, stop: ['！再']})).json();
   assert.equal(ordinary.choices[0].message.content, '你好');
   const update = commands.find(command => command.action === 'UpdateModelUserSettings');
-  assert.deepEqual(JSON.parse(update.body.UserSettings).map(item => item.Value), ['32', '简短回答']);
+  assert.deepEqual(JSON.parse(update.body.UserSettings).map(item => item.Value), ['32', '简短回答', 'low']);
   assert.equal(commands.find(command => command.action === 'Chat').body.MessageID, 'message');
 
-  const openStream = await request('/v1/chat/completions', {...input, stream: true, stream_options: {include_usage: true}});
+  const tools = [{type: 'function', function: {name: 'lookup', parameters: {type: 'object'}}}];
+  const openStream = await request('/v1/chat/completions', {...input, stream: true, stream_options: {include_usage: true},
+    store: false, tools, tool_choice: 'auto', reasoning_effort: 'high'});
   assert.equal(openStream.status, 200);
   const openFrames = await openStream.text();
   assert.match(openFrames, /"content":"你好！"/);
   assert.match(openFrames, /"total_tokens":14/);
   assert.match(openFrames, /data: \[DONE\]/);
+  const lastUpdate = commands.filter(command => command.action === 'UpdateModelUserSettings').at(-1);
+  assert.equal(JSON.parse(lastUpdate.body.UserSettings).find(setting => setting.Name === 'reasoning_effort').Value, 'high');
+  const unsupportedEffort = await request('/v1/chat/completions', {...input, reasoning_effort: 'medium'});
+  assert.equal(unsupportedEffort.status, 200);
+  await unsupportedEffort.json();
+  const fallback = commands.filter(command => command.action === 'UpdateModelUserSettings').at(-1);
+  assert.equal(JSON.parse(fallback.body.UserSettings).find(setting => setting.Name === 'reasoning_effort').Value, 'low');
 
   const anth = {model, messages: [{role: 'user', content: [{type: 'text', text: '你好'}]}], max_tokens: 64};
   const anthHeaders = {'x-api-key': key, 'anthropic-version': '2023-06-01'};
@@ -111,8 +121,9 @@ test('HiAgent 网关通过三种协议处理模型目录、文本和 SSE', async
   const gemStream = await request(gemPath + ':streamGenerateContent?alt=sse', gem, gemHeaders);
   assert.match(await gemStream.text(), /"finishReason":"STOP"/);
 
-  const invalid = await request('/v1/chat/completions', {...input, tools: []});
+  const invalid = await request('/v1/chat/completions', {...input, tools, tool_choice: 'required'});
   assert.equal(invalid.status, 400);
+  assert.equal((await request('/v1/chat/completions', {...input, store: true})).status, 400);
   const unknown = await request('/v1/messages', {...anth, model: 'missing'}, anthHeaders);
   assert.equal(unknown.status, 404);
 });

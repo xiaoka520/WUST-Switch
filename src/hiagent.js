@@ -113,7 +113,7 @@ export class HiAgent {
     const fields = {system_prompt: systems.length ? systems.join('\n\n') : undefined,
       max_tokens: input.maxTokens, temperature: input.temperature, top_p: input.topP};
     const config = Object.entries(fields).filter(([, value]) => value !== undefined);
-    if (config.length) {
+    if (config.length || input.reasoningEffort !== undefined) {
       const target = {WorkspaceID, ConversationID, SessionID, ModelServiceID: model.serviceId};
       const current = await this.#rpc('GetModelUserSettings', target, signal);
       const settings = parse(current.ModelVersionConfiguration?.UserSettings ?? '[]');
@@ -123,7 +123,13 @@ export class HiAgent {
         if (!setting) throw new HttpError(400, '此 HiAgent 模型不支持 ' + key);
         setting.Value = String(value);
       }
-      await this.#rpc('UpdateModelUserSettings', {...target, UserSettings: JSON.stringify(settings)}, signal);
+      const reasoning = settings.find(parameter => parameter.Name === 'reasoning_effort' && parameter.Show);
+      const supportedEffort = input.reasoningEffort !== undefined && Array.isArray(reasoning?.Options) &&
+        reasoning.Options.some(option => typeof option === 'string' && option.split(':', 1)[0] === input.reasoningEffort);
+      if (supportedEffort) reasoning.Value = input.reasoningEffort;
+      if (config.length || supportedEffort) {
+        await this.#rpc('UpdateModelUserSettings', {...target, UserSettings: JSON.stringify(settings)}, signal);
+      }
     }
 
     const response = await this.#rpc('BatchCreateMessages', {WorkspaceID, ConversationID,

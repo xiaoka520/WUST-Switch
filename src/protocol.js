@@ -43,7 +43,7 @@ function messages(items, format) {
 
 export function normalize(format, body, routeModel, routeStream) {
   const common = ['model', 'messages', 'stream', 'max_tokens', 'temperature', 'top_p'];
-  let model, history, stream, maxTokens, temperature, topP, stop, includeUsage;
+  let model, history, stream, maxTokens, temperature, topP, stop, includeUsage, reasoningEffort;
   if (format === 'gemini') {
     fields(body, ['contents', 'systemInstruction', 'system_instruction', 'generationConfig', 'generation_config'], '请求');
     const config = body.generationConfig ?? body.generation_config ?? {};
@@ -59,7 +59,8 @@ export function normalize(format, body, routeModel, routeStream) {
     }
     ({maxOutputTokens: maxTokens, temperature, topP, stopSequences: stop} = config);
   } else {
-    const extras = format === 'openai' ? ['max_completion_tokens', 'stop', 'stream_options', 'n'] : ['system', 'stop_sequences'];
+    const extras = format === 'openai' ? ['max_completion_tokens', 'stop', 'stream_options', 'n', 'store', 'tools',
+      'tool_choice', 'reasoning_effort'] : ['system', 'stop_sequences'];
     fields(body, [...common, ...extras], '请求');
     ({model, stream = false, temperature, top_p: topP} = body);
     history = messages(body.messages, format);
@@ -70,6 +71,12 @@ export function normalize(format, body, routeModel, routeStream) {
       if (body.system !== undefined) history.unshift({role: 'system', content: textContent(body.system, format)});
     } else {
       requireInput(body.n === undefined || body.n === 1, '仅支持一个候选结果');
+      requireInput(body.store == null || body.store === false, '网关不支持 OpenAI store=true');
+      requireInput(body.tools == null || Array.isArray(body.tools), 'tools 必须是数组');
+      requireInput(body.tool_choice == null || ['auto', 'none'].includes(body.tool_choice), 'HiAgent 文本接口不支持强制工具调用');
+      reasoningEffort = body.reasoning_effort ?? undefined;
+      requireInput(reasoningEffort === undefined || (typeof reasoningEffort === 'string' && /^[a-z][a-z0-9_-]{0,23}$/.test(reasoningEffort)),
+        'reasoning_effort 必须是有效的思考等级');
       if (body.stream_options !== undefined) {
         fields(body.stream_options, ['include_usage'], 'stream_options');
         requireInput(stream === true && typeof body.stream_options.include_usage === 'boolean', 'stream_options 需要流式请求及 include_usage 布尔值');
@@ -84,7 +91,7 @@ export function normalize(format, body, routeModel, routeStream) {
   requireInput(topP === undefined || (Number.isFinite(topP) && topP >= 0 && topP <= 1), 'top_p 必须在 0 至 1 之间');
   if (typeof stop === 'string' && format === 'openai') stop = [stop];
   requireInput(stop === undefined || (Array.isArray(stop) && stop.length <= 32 && stop.every(s => typeof s === 'string' && s.length && s.length <= 4096)), '停止序列须为不超过 32 项的字符串数组，每项限 1 至 4096 个字符');
-  return { model, history, stream, maxTokens, temperature, topP, stop, includeUsage };
+  return { model, history, stream, maxTokens, temperature, topP, stop, includeUsage, reasoningEffort };
 }
 
 const reasons = {
