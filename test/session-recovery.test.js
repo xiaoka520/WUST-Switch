@@ -60,6 +60,46 @@ function schoolMock(t, {account = 'hiagent-a', needsPasskey = false, uv = false,
   return calls;
 }
 
+test('HiAgent 推理流每次收到数据都重置空闲超时，结束后停止计时', async t => {
+  const {session} = await setup(t, {passkey: false});
+  schoolMock(t);
+  assert.equal(await session.renew(), true);
+  t.mock.timers.enable({apis: ['setTimeout']});
+  let upstream;
+  let upstreamSignal;
+  t.mock.method(globalThis, 'fetch', async (url, {signal}) => {
+    assert.equal(url.searchParams.get('Action'), 'Chat');
+    upstreamSignal = signal;
+    return new Response(new ReadableStream({
+      start(controller) {
+        upstream = controller;
+        signal.addEventListener('abort', () => controller.error(signal.reason), {once: true});
+      }
+    }), {headers: {'Content-Type': 'text/event-stream'}});
+  });
+  const path = '/api/bypass/aigw?Action=Chat';
+  const stream = await session.request(path, {}, {stream: true});
+  const reader = stream[Symbol.asyncIterator]();
+  for (const text of ['首段', '次段']) {
+    t.mock.timers.tick(80_000);
+    assert.equal(upstreamSignal.aborted, false);
+    upstream.enqueue(new TextEncoder().encode(text));
+    assert.deepEqual(await reader.next(), {value: text, done: false});
+  }
+  const waiting = reader.next();
+  t.mock.timers.tick(119_999);
+  assert.equal(upstreamSignal.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(upstreamSignal.aborted, true);
+  await assert.rejects(waiting, {name: 'TimeoutError'});
+
+  const completed = await session.request(path, {}, {stream: true});
+  upstream.close();
+  assert.deepEqual(await completed[Symbol.asyncIterator]().next(), {value: undefined, done: true});
+  t.mock.timers.tick(120_000);
+  assert.equal(upstreamSignal.aborted, false);
+});
+
 test('私钥和 Cookie 自动迁移加密，主密钥独立且丢失或被替换时拒绝解密', async t => {
   const {directory, store} = await setup(t, {passkey: false, cookies: false});
   const file = join(directory, 'school-passkey.json');

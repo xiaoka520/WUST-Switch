@@ -17,6 +17,37 @@ const personal = school + '/personalInfo/personCenter/index.html';
 const modelsURL = hiagent + '/api/aigw?Action=ListModelByPublic&Version=2023-08-01&Region=cn-north-1';
 const modes = {'3': '短信验证码', '4': '企业微信验证码', '10': '安全令牌 OTP'};
 const codeNames = {'3': 'reAuthDynamicCodeType', '4': 'reAuthWChatDynamicCodeType'};
+function inferenceTimeout() {
+  const controller = new AbortController();
+  let timer;
+  const stop = () => clearTimeout(timer);
+  const refresh = () => {
+    stop();
+    timer = setTimeout(() => controller.abort(new DOMException('HiAgent 推理超过等待时间', 'TimeoutError')), 120_000).unref();
+  };
+  refresh();
+  return {signal: controller.signal, refresh, stop};
+}
+
+async function* readInferenceStream(body, timeout) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  try {
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      timeout.refresh();
+      const text = decoder.decode(value, {stream: true});
+      if (text) yield text;
+    }
+    const tail = decoder.decode();
+    if (tail) yield tail;
+  } finally {
+    timeout.stop();
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
 
 function findJsonValue(script, key) {
   const found = script.match(new RegExp('"' + key + '"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*"|true|false|[0-9]+)'))?.[1];
@@ -675,9 +706,9 @@ export class SchoolSession {
     });
   }
 
-  async #hiagent(jar, url, payload, {signal, stream = false, referer = market} = {}) {
+  async #hiagent(jar, url, payload, {signal, stream = false, referer = market, timeoutSignal} = {}) {
     try {
-      return await fetchSchool(jar, url, {method: 'POST', signal, timeout: stream ? 120_000 : 30_000,
+      return await fetchSchool(jar, url, {method: 'POST', signal, timeoutSignal,
         headers: {'Content-Type': 'application/json', Origin: hiagent, Referer: referer,
           Accept: stream ? 'text/event-stream' : 'application/json', ...await hiAgentHeaders(jar, url)},
         body: JSON.stringify(payload)});
@@ -698,14 +729,31 @@ export class SchoolSession {
     await this.#ensure();
     const url = trustedURL(path, hiagent);
     if (url.origin !== hiagent || !url.pathname.startsWith('/api/')) throw new HttpError(400, 'HiAgent 地址错误');
-    let response = await this.#hiagent(this.jar, url, payload, {signal, stream});
+    const timeout = stream ? inferenceTimeout() : undefined;
+    const options = {signal, stream, timeoutSignal: timeout?.signal};
+    let readingStream = false;
+    try {
+      const response = await this.#requestHiAgent(url, payload, options, retryOnRenewal);
+      if (timeout && response.headers.get('content-type')?.includes('text/event-stream') && response.body) {
+        timeout.refresh();
+        readingStream = true;
+        return readInferenceStream(response.body, timeout);
+      }
+      return await readJSON(response);
+    } finally {
+      if (!readingStream) timeout?.stop();
+    }
+  }
+
+  async #requestHiAgent(url, payload, options, retryOnRenewal) {
+    let response = await this.#hiagent(this.jar, url, payload, options);
     if ([301, 302, 401, 403].includes(response.status) || response.headers.get('content-type')?.includes('text/html')) {
       await response.body?.cancel();
       this.#layers.hiagent = 'required';
       this.status = 'restoring';
       const renewed = await this.renew();
       if (!renewed || !retryOnRenewal) throw new HttpError(503, this.#lastError?.message ?? '会话已续期，请重试当前请求');
-      response = await this.#hiagent(this.jar, url, payload, {signal, stream});
+      response = await this.#hiagent(this.jar, url, payload, options);
     }
     if (!response.ok) {
       await response.body?.cancel();
@@ -715,10 +763,7 @@ export class SchoolSession {
     }
     this.#layers.hiagent = 'authenticated';
     if (this.#lastError?.layer === 'hiagent') this.#lastError = undefined;
-    if (stream && response.headers.get('content-type')?.includes('text/event-stream') && response.body) {
-      return response.body.pipeThrough(new TextDecoderStream());
-    }
-    return readJSON(response);
+    return response;
   }
 
   async renew() {

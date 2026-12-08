@@ -81,6 +81,8 @@ Web UI 经过公网访问时，请通过保留原始 Host 的 HTTPS 反向代理
 
 OpenAI 和 Anthropic 默认返回 SSE，显式传 `"stream": false` 时返回完整 JSON。Gemini 由 `generateContent` 和 `streamGenerateContent` 路径选择响应方式。CLI `chat` 默认流式输出，可用 `--no-stream` 一次性输出。OpenAI 可在 `stream_options` 请求流结束用量。Anthropic 流开始时上游尚未提供输入用量，最终的 `message_delta` 会补上上游返回的 token 统计。Anthropic 还可用明确区分协议的 `/anthropic/v1/models` 和 `/anthropic/v1/messages`。
 
+网关等待 HiAgent 推理响应和后续数据的空闲上限为 120 秒。每次收到上游数据后重新开始计时。
+
 当前兼容范围为文本、系统提示、常规采样参数、输出长度与停止序列。停止序列由网关在输出端截断，上游用量仍按真实推理统计。多模态与 OpenAI Responses 不在当前实现中。HiAgent 模型体验的单次调用以一条用户消息启动。网关创建独立会话，并将历史消息和工具结果按顺序编码为文本。由代理创建的会话会显示在 HiAgent 的体验记录中。
 
 在 DeepSeek Harness 中用 `openai-completions` 导入，Base URL 填 API 地址加 `/v1`。OpenAI 接口支持已声明的函数工具、`tool_choice` 和 `role: tool` 回传，流式和非流式响应都可返回 `tool_calls`。网关转接模型的调用，终端命令由 DSH 按其权限和审批规则执行。`reasoning_effort` 会映射到模型列出的同名等级，其余情况使用模型默认值。

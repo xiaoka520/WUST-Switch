@@ -52,7 +52,7 @@ export async function fetchSchool(jar, address, options = {}) {
   headers.set('User-Agent', userAgent);
   headers.set('Accept-Language', 'zh-CN,zh-Hans;q=0.9,en;q=0.8');
   if (url.origin === school && !headers.has('Accept')) headers.set('Accept', casPageAccept);
-  const timeout = AbortSignal.timeout(options.timeout ?? 30_000);
+  const timeout = options.timeoutSignal ?? AbortSignal.timeout(options.timeout ?? 30_000);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   for (let count = 0; count <= 12; count++) {
     const cookies = await jar.getCookieString(url.href);
