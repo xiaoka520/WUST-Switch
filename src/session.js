@@ -3,7 +3,7 @@ import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse } from 'parse5';
 import { HttpError } from './protocol.js';
-import { ajax, attributes, casForm, cookie, encryptCAS, fetchSchool, hiagent, market, newJar, nodes,
+import { ajax, attributes, casForm, cookie, encryptCAS, establishHiAgentLogin, fetchSchool, hiagent, hiAgentHeaders, market, newJar, nodes,
   openHiAgent, postForm, readJSON, school, schoolLoginRejection, trust, trustContinuation, trustedURL } from './school-http.js';
 import { assertPasskey, createPasskey } from './school-passkey.js';
 import { prepareManualSlider, SchoolSliderRejected, schoolNeedsSlider, verifyManualSlider, verifySchoolSlider } from './school-slider.js';
@@ -199,17 +199,23 @@ export class SchoolSession {
       await landing.body?.cancel();
     }
     const referer = pending.verifiedLanding.href;
+    const user = await establishHiAgentLogin(pending.jar, referer);
     const probe = await this.#hiagent(pending.jar, modelsURL,
       {Filter: {Types: ['text-generation'], IsPublished: true}, ListOpt: {PageNumber: 1, PageSize: 1}}, {referer});
     if (!probe.ok || !probe.headers.get('content-type')?.includes('json')) {
       await probe.body?.cancel();
-      throw new HttpError(503, '已进入 HiAgent 页面，但模型接口未确认会话（HTTP ' + probe.status + '）');
+      throw new HttpError(503, 'HiAgent 登录已确认，但模型接口拒绝请求（HTTP ' + probe.status + '）');
     }
-    if (!(await readJSON(probe)).Result) throw new HttpError(503, '已进入 HiAgent 页面，但模型接口未返回会话结果');
-    await savePrivate(this.cookieFile, {cookies: pending.jar.serializeSync()});
+    const models = await readJSON(probe);
+    if ((models.Result?.Items !== null && !Array.isArray(models.Result?.Items)) ||
+        models.ResponseMetadata?.Error || models.Result.BaseResp?.StatusCode) {
+      throw new HttpError(503, 'HiAgent 登录已确认，但模型接口未返回模型结果');
+    }
+    const workspace = typeof user.ID === 'string' && /^[A-Za-z0-9_-]{5,100}$/.test(user.ID) ? 'personal-' + user.ID : undefined;
+    await savePrivate(this.cookieFile, {cookies: pending.jar.serializeSync(), workspace});
     this.jar = pending.jar;
     this.#trustedSession = true;
-    this.#workspace = undefined;
+    this.#workspace = workspace;
     this.#pending = undefined;
     this.#registration = undefined;
     this.status = 'ready';
@@ -344,10 +350,9 @@ export class SchoolSession {
   }
 
   async #hiagent(jar, url, payload, {signal, stream = false, referer = market} = {}) {
-    const token = await cookie(jar, url, 'x-csrf-token');
     return fetchSchool(jar, url, {method: 'POST', signal, timeout: stream ? 120_000 : 30_000,
       headers: {'Content-Type': 'application/json', Origin: hiagent, Referer: referer,
-        Accept: stream ? 'text/event-stream' : 'application/json', ...(token ? {'x-csrf-token': token} : {})},
+        Accept: stream ? 'text/event-stream' : 'application/json', ...await hiAgentHeaders(jar, url)},
       body: JSON.stringify(payload)});
   }
 

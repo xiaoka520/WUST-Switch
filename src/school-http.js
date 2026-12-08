@@ -7,6 +7,8 @@ export const school = 'https://auth.wust.edu.cn';
 export const trust = 'https://atrust.wust.edu.cn';
 export const hiagent = 'https://hiagent.wust.edu.cn';
 export const market = hiagent + '/product/maas/model-market';
+const hiAgentCASCallback = hiagent + '/api/auth/callback';
+const hiAgentRegion = 'cn-north-1';
 const allowed = new Set([school, trust, hiagent]);
 const casPageAccept = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
 const casAjaxAccept = 'application/json, text/javascript, */*; q=0.01';
@@ -24,7 +26,8 @@ const tracePaths = new Set(['/authserver/login', '/authserver/reAuthCheck/reAuth
   '/authserver/checkNeedCaptcha.htl', '/authserver/common/openSliderCaptcha.htl', '/authserver/common/verifySliderCaptcha.htl',
   '/passport/v1/auth/cas', '/passport/v1/auth/authCheck', '/passport/v1/auth/accessCheck', '/passport/v1/public/casLogin',
   '/passport/v1/public/authConfig', '/controller/v1/public/verify', '/controller/v1/public/reportEnv', '/portal/shortcut.html',
-  '/product/maas/model-market', '/api/aigw']);
+  '/lyuapServer/login', '/product/maas/model-market', '/login', '/login-success', '/api/auth/login',
+  '/api/auth/callback', '/api/auth/checkLogin', '/api/platform/config', '/api/iam', '/api/aigw']);
 const traceParameters = ['service', 'ticket', 't', 'appUrl', 'source', 'dest', 'nextService', 'type', 'err_info', 'data'];
 function traceAddress(url) {
   const fields = traceParameters.filter(key => url.searchParams.has(key));
@@ -331,4 +334,78 @@ export async function openHiAgent(jar, {continuation, referer, signal, handoff} 
   await response.body?.cancel();
   if (page.origin === school) throw new HttpError(503, '学校会话需要重新认证后才能访问 HiAgent');
   throw new HttpError(503, 'HiAgent 页面未通过会话校验（HTTP ' + response.status + '）');
+}
+
+export async function hiAgentHeaders(jar, url) {
+  const token = await cookie(jar, url, 'x-csrf-token');
+  return {'x-top-region': hiAgentRegion, ...(token ? {'x-csrf-token': token} : {})};
+}
+
+async function readHiAgentLogin(jar, referer) {
+  const response = await fetchSchool(jar, hiagent + '/api/auth/checkLogin', {
+    headers: {Accept: 'application/json', Referer: referer, 'x-top-region': hiAgentRegion}
+  });
+  if ([401, 403].includes(response.status)) {
+    await response.body?.cancel();
+    return null;
+  }
+  if (!response.ok || !response.headers.get('content-type')?.includes('json')) {
+    await response.body?.cancel();
+    throw new HttpError(503, `HiAgent 登录状态接口异常（HTTP ${response.status}）`);
+  }
+  const user = (await readJSON(response)).Result;
+  if (user?.FirstLogin === true || user?.PasswordExpired === true) {
+    throw new HttpError(503, 'HiAgent 要求在学校网页处理首次登录或密码更新');
+  }
+  return typeof user?.FakeToken === 'string' && user.FakeToken && user.ID ? user : null;
+}
+
+export async function establishHiAgentLogin(jar, referer) {
+  const existing = await readHiAgentLogin(jar, referer);
+  if (existing) return existing;
+
+  const redirectPath = new URL(market).pathname;
+  const loginPage = hiagent + '/login?redirect_uri=' + encodeURIComponent(redirectPath);
+  const page = await fetchSchool(jar, loginPage, {headers: {Referer: referer}});
+  await page.body?.cancel();
+  if (!page.ok) throw new HttpError(503, `HiAgent 登录页无法打开（HTTP ${page.status}）`);
+
+  const request = async (path, payload) => {
+    const url = hiagent + path;
+    const headers = {Accept: 'application/json', Referer: loginPage, ...await hiAgentHeaders(jar, url)};
+    const response = await fetchSchool(jar, url, payload === undefined ? {headers} : {
+      method: 'POST', headers: {...headers, Origin: hiagent, 'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    if (!response.ok || !response.headers.get('content-type')?.includes('json')) {
+      await response.body?.cancel();
+      throw new HttpError(503, `HiAgent CAS 登录请求失败（${new URL(url).pathname}，HTTP ${response.status}）`);
+    }
+    return readJSON(response);
+  };
+  const platform = await request('/api/platform/config?returnEnvs=true&returnSetting=true');
+  const tenant = platform.Result?.Env?.DEFAULT_TENANT;
+  if (typeof tenant !== 'string' || !tenant) throw new HttpError(503, 'HiAgent 未提供默认登录租户');
+  const providers = await request('/api/iam?Action=ListTenantIDP&Version=2024-12-25',
+    {TenantName: tenant, Offset: 0, Limit: 4, Status: 1});
+  const casProviders = Array.isArray(providers.Result?.List) ? providers.Result.List.filter(provider =>
+    typeof provider?.IDPType === 'string' && provider.IDPType.toLowerCase() === 'cas' &&
+    typeof provider.Id === 'string' && provider.Id) : [];
+  if (casProviders.length !== 1) throw new HttpError(503, 'HiAgent 未提供唯一可用的学校 CAS 登录方式');
+
+  const login = await request('/api/auth/login', {SSO: 'CAS', IdpID: casProviders[0].Id, RedirectUrl: redirectPath});
+  const entry = trustedURL(login.redirect_uri ?? login.Result?.redirect_uri, hiagent);
+  if (entry.origin !== school || !['/lyuapServer/login', '/authserver/login'].includes(entry.pathname) ||
+      entry.searchParams.get('service') !== hiAgentCASCallback) {
+    throw new HttpError(502, 'HiAgent 未返回预期的学校 CAS 回调地址');
+  }
+  const callback = await fetchSchool(jar, entry, {follow: true, headers: {Referer: loginPage}});
+  const landed = new URL(callback.url);
+  await callback.body?.cancel();
+  if (!callback.ok || landed.origin !== hiagent) {
+    throw new HttpError(503, 'aTrust 已通过，但学校未完成 HiAgent 的 CAS 回调');
+  }
+  const user = await readHiAgentLogin(jar, landed.href);
+  if (!user) throw new HttpError(503, 'HiAgent CAS 回调已返回，登录状态接口仍未确认会话');
+  return user;
 }

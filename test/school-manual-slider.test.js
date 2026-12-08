@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { PNG } from 'pngjs';
-import { school, trust, market } from '../src/school-http.js';
+import { hiagent, school, trust, market } from '../src/school-http.js';
 import { SchoolSession } from '../src/session.js';
 
 test('自动匹配失败后用手动滑块继续，学校校验通过前不会提交密码', async t => {
@@ -22,10 +22,14 @@ test('自动匹配失败后用手动滑块继续，学校校验通过前不会�
   const portal = trust + '/portal/shortcut.html?t=fixture';
   const cas = trust + '/passport/v1/public/casLogin?sfDomain=fixture';
   const login = school + '/authserver/login?service=' + encodeURIComponent(trust + '/passport/v1/auth/cas');
+  const appCallback = hiagent + '/api/auth/callback';
+  const appService = '?service=' + encodeURIComponent(appCallback);
+  const appCAS = school + '/lyuapServer/login' + appService;
+  const appLogin = school + '/authserver/login' + appService;
   const form = '<form id="pwdFromId" method="post" action="/authserver/login">' +
     '<input type="hidden" id="pwdEncryptSalt" value="abcdefghijklmnop">' +
     '<input name="execution" type="hidden" value="fixture"><input name="_eventId" type="hidden" value="submit"></form>';
-  const redirect = target => new Response(null, {status: 302, headers: {Location: target}});
+  const redirect = (target, headers) => new Response(null, {status: 302, headers: {Location: target, ...headers}});
   let submitted = false;
   let checks = 0;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -49,8 +53,38 @@ test('自动匹配失败后用手动滑块继续，学校校验通过前不会�
       assert.ok(fields.get('password')?.length > 30);
       assert.notEqual(fields.get('password'), 'fixture-password');
       submitted = true;
-      response = redirect(market);
-    } else if (url.pathname === '/api/aigw') response = Response.json({Result: {}});
+      response = redirect(market, {'Set-Cookie': 'CASTGC=school-session; Path=/; Secure; HttpOnly'});
+    } else if (url.pathname === '/api/auth/checkLogin') {
+      assert.equal(options.method, 'GET');
+      response = options.headers.get('cookie')?.includes('x-csrf-token=app-session') ?
+        Response.json({Result: {ID: 'fixture-person', FakeToken: 'fixture-token'}}) : new Response(null, {status: 401});
+    } else if (url.origin === hiagent && url.pathname === '/login') {
+      response = new Response(null);
+    } else if (url.pathname === '/api/platform/config') {
+      response = Response.json({Result: {Env: {DEFAULT_TENANT: 'fixture'}}});
+    } else if (url.pathname === '/api/iam') {
+      assert.equal(url.searchParams.get('Action'), 'ListTenantIDP');
+      assert.equal(JSON.parse(options.body).TenantName, 'fixture');
+      response = Response.json({Result: {List: [{IDPType: 'cas', Id: 'fixture-idp'}]}});
+    } else if (url.pathname === '/api/auth/login') {
+      assert.deepEqual(JSON.parse(options.body), {SSO: 'CAS', IdpID: 'fixture-idp', RedirectUrl: new URL(market).pathname});
+      response = Response.json({redirect_uri: appCAS});
+    } else if (url.href === appCAS) {
+      response = redirect(appLogin);
+    } else if (url.href === appLogin) {
+      assert.equal(options.method, 'GET');
+      assert.match(options.headers.get('cookie'), /CASTGC=school-session/);
+      response = redirect(appCallback + '?ticket=fixture');
+    } else if (url.pathname === '/api/auth/callback') {
+      assert.equal(options.headers.get('cookie'), null);
+      response = redirect(hiagent + '/login-success', {'Set-Cookie': 'x-csrf-token=app-session; Path=/; Secure'});
+    } else if (url.pathname === '/login-success') {
+      response = new Response(null);
+    } else if (url.pathname === '/api/aigw') {
+      assert.equal(options.headers.get('x-csrf-token'), 'app-session');
+      assert.equal(options.headers.get('x-top-region'), 'cn-north-1');
+      response = Response.json({Result: {Items: []}});
+    }
     else assert.fail('unexpected request to ' + url.pathname);
     Object.defineProperty(response, 'url', {value: url.href});
     return response;
@@ -71,6 +105,7 @@ test('自动匹配失败后用手动滑块继续，学校校验通过前不会�
   await assert.rejects(session.submitSlider({...movement, id: initial.slider.id}), {status: 400});
   assert.equal(checks, 1);
   assert.deepEqual(await session.submitSlider({...movement, id: retry.slider.id}), {state: 'ready'});
+  assert.equal(await session.workspace(), 'personal-fixture-person');
   assert.equal(submitted, true);
   assert.equal((await session.publicState()).slider, undefined);
 });
