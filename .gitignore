@@ -1,3 +1,4 @@
 .wustswitch/
 .env
 node_modules/
+.wustswitch.credentials-key

@@ -15,6 +15,9 @@ const help = `WUSTSwitch
   admin-token                   显示 Web UI 管理令牌
   key                           登录后生成并显示网关 API 密钥
   status                        查看当前上游与会话状态
+  otp [--remove]                导入已有学校 OTP 密钥或移除本地 OTP
+  cancel-login                  取消当前学校认证任务
+  logout [--forget-passkey]     退出学校会话，可移除本地通行密钥
   login [--passkey | --password] 学校登录，可选择通行密钥或账密
   passkey                       登录后登记学校通行密钥
   refresh                       向 HiAgent 刷新模型列表
@@ -123,7 +126,7 @@ function portNumber(value, name) {
 async function main() {
   const {values, positionals} = parseArgs({allowPositionals: true, options: {
     port: {type: 'string'}, 'web-port': {type: 'string'}, demo: {type: 'boolean'}, stream: {type: 'boolean'}, 'no-stream': {type: 'boolean'},
-    model: {type: 'string'}, passkey: {type: 'boolean'}, password: {type: 'boolean'}, help: {type: 'boolean', short: 'h'}
+    remove: {type: 'boolean'}, 'forget-passkey': {type: 'boolean'}, model: {type: 'string'}, passkey: {type: 'boolean'}, password: {type: 'boolean'}, help: {type: 'boolean', short: 'h'}
   }});
   const [command, ...rest] = positionals;
   if (values.help || !command) return console.log(help);
@@ -213,7 +216,21 @@ async function main() {
     return response;
   };
   if (command === 'status') console.log(JSON.stringify(await (await request('/admin/status')).json(), null, 2));
-  else if (command === 'key') {
+  else if (command === 'otp') {
+    if (values.remove) await requestJSON(request, '/admin/otp/forget', {});
+    else {
+      if (!process.stdin.isTTY) throw new Error('请在交互终端或面板导入 OTP');
+      await terminalAuth(async question => {
+        const secret = await question('学校 OTP 密钥或 otpauth 链接：', true);
+        const code = await question('验证器中的六位 OTP：');
+        await requestJSON(request, '/admin/otp', {secret, code});
+      });
+    }
+    console.log(values.remove ? '已移除本地 OTP。' : 'OTP 已校验并保存，通行密钥登录需要二次验证时将自动使用。');
+  } else if (command === 'cancel-login' || command === 'logout') {
+    const path = command === 'logout' ? '/admin/logout' : '/admin/login/cancel';
+    console.log(JSON.stringify(await requestJSON(request, path, {forgetPasskey: Boolean(values['forget-passkey'])}), null, 2));
+  } else if (command === 'key') {
     console.log((await (await request('/admin/key', {})).json()).key);
   } else if (command === 'login' || command === 'passkey') {
     if (values.passkey && values.password) throw new Error('请选择一种学校登录方式');

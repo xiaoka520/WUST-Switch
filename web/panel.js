@@ -6,6 +6,9 @@ let mode;
 let ready = false;
 let loading = false;
 let sliderDrag;
+let active = 'openai';
+let authPending = false;
+let authenticating = 0;
 
 const formats = {
   openai: {base: '/v1', method: 'POST /chat/completions', header: 'Authorization: Bearer'},
@@ -13,9 +16,10 @@ const formats = {
   gemini: {base: '/v1beta', method: 'POST /models/{model}:generateContent', header: 'x-goog-api-key'}
 };
 const schoolStates = {stopped: '等待学校登录', ready: '会话可用', restoring: '正在续期',
-  handoff: '等待 HiAgent 会话', slider: '等待手动滑块验证', password: '等待学校账密', verification: '等待二次验证', passkey: '需要通行密钥登录'};
+  unavailable: '上游服务暂不可用', interaction_required: '需要人工认证', handoff: '等待 HiAgent 会话', slider: '等待手动滑块验证', password: '等待学校账密', verification: '等待二次验证', passkey: '需要通行密钥登录'};
 
 function choose(format) {
+  active = format;
   const spec = formats[format];
   get('endpoint').textContent = apiBase ? apiBase + spec.base : '正在读取 API 地址';
   get('method').textContent = spec.method + ' · ' + spec.header;
@@ -30,12 +34,15 @@ function feedback(message = '', error = false) {
 }
 
 function toggle() {
+  get('cancel-login').hidden = !authPending && authenticating === 0;
   get('copy').disabled = !apiBase;
   get('login').disabled = loading || mode !== 'hiagent';
   get('refresh').disabled = loading || !ready;
   get('generate-key').disabled = loading || !ready;
   get('passkey').disabled = loading || !ready;
   get('passkey-login').disabled = loading;
+  get('logout').disabled = loading;
+  get('forget-passkey').disabled = loading;
   get('submit-password').disabled = loading;
   get('slider-submit').disabled = loading || !sliderDrag;
 }
@@ -47,6 +54,17 @@ function setStatus(result) {
   get('status').lastChild.textContent = state;
   get('status').dataset.ready = String(ready);
   get('school-state').textContent = state;
+  get('otp-state').textContent = result.otpConfigured ? '已配置。通行密钥登录需要 OTP 时自动验证。' : '可导入已在学校绑定的 OTP，补全通行密钥登录的二次验证。';
+  get('forget-otp').hidden = !result.otpConfigured;
+  authPending = result.authPending;
+  get('logout').hidden = mode !== 'hiagent' || (!result.identity && !ready);
+  get('forget-passkey').hidden = !result.passkeyRegistered && !result.passkeyNeedsRegistration;
+  const layerNames = {cas: '学校认证', atrust: 'aTrust', hiagent: 'HiAgent'};
+  const layerStates = {unknown: '待确认', checking: '检查中', authenticated: '已确认', required: '待认证',
+    error: '服务异常', verification: '待验证', signed_out: '已退出'};
+  const layers = Object.entries(result.layers ?? {}).map(([key, value]) => layerNames[key] + ' ' + (layerStates[value] ?? value));
+  get('auth-detail').textContent = [result.identity?.account, ...layers, result.lastError?.message].filter(Boolean).join(' · ');
+  if (!result.authPending) showForm();
   get('login').textContent = result.state === 'handoff' ? '重试连接 HiAgent' : '学校登录';
   get('connected-actions').hidden = !ready;
   get('passkey-login').hidden = !result.passkeyRegistered || ready;
@@ -55,19 +73,26 @@ function setStatus(result) {
   get('credential').hidden = !result.passkeyLabel;
   get('passkey-name').textContent = result.passkeyLabel ?? '';
   get('generate-key').textContent = result.apiKeyCreated ? '显示网关 API 密钥' : '生成网关 API 密钥';
-  if (result.slider) showSlider(result.slider);
+  if (result.state === 'password') showForm('school-password');
+  else if (result.slider && sliderChallenge?.id !== result.slider.id) showSlider(result.slider);
   else if (result.verification && !ready) showMFA(result.verification);
   toggle();
 }
 
 async function call(path, body) {
-  const headers = {};
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const response = await fetch(path, {method: body === undefined ? 'GET' : 'POST', headers,
-    body: body === undefined ? undefined : JSON.stringify(body)});
-  const result = await response.json();
-  if (!response.ok) throw Object.assign(new Error(result.error?.message ?? '网关请求失败'), {status: response.status});
-  return result;
+  const authentication = path !== '/admin/login/cancel' && /^\/admin\/(login|passkey)(?:\/|$)/.test(path);
+  if (authentication) { authenticating++; toggle(); }
+  try {
+    const headers = {};
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const response = await fetch(path, {method: body === undefined ? 'GET' : 'POST', headers,
+      body: body === undefined ? undefined : JSON.stringify(body)});
+    const result = await response.json();
+    if (!response.ok) throw Object.assign(new Error(result.error?.message ?? '网关请求失败'), {status: response.status});
+    return result;
+  } finally {
+    if (authentication) { authenticating--; toggle(); }
+  }
 }
 
 const number = new Intl.NumberFormat('zh-CN');
@@ -249,6 +274,28 @@ get('mfa').addEventListener('submit', event => {
   });
 });
 
+get('cancel-login').addEventListener('click', async () => {
+  get('cancel-login').disabled = true;
+  try {
+    await call('/admin/login/cancel', {});
+    showForm();
+    setStatus(await call('/admin/status'));
+    feedback('已取消学校认证任务。');
+  } catch (error) { feedback(error.message, true); }
+  finally { get('cancel-login').disabled = false; }
+});
+for (const [id, forgetPasskey] of [['logout', false], ['forget-passkey', true]]) {
+  get(id).addEventListener('click', () => run(async () => {
+    await call('/admin/logout', {forgetPasskey});
+    showForm();
+    get('key').value = '';
+    get('key-output').hidden = true;
+    renderModels([]);
+    setStatus(await call('/admin/status'));
+    feedback(forgetPasskey ? '已退出并移除本地凭据。学校端设备记录可在个人中心管理。' : '已退出。可使用通行密钥重新登录。');
+  }));
+}
+
 get('passkey-login').addEventListener('click', () => run(async () => {
   await loggedIn(await call('/admin/passkey/login', {}));
 }));
@@ -277,6 +324,23 @@ get('passkey-form').addEventListener('submit', event => {
     feedback('学校通行密钥已登记。');
   });
 });
+
+get('otp-form').addEventListener('submit', event => {
+  event.preventDefault();
+  void run(async () => {
+    const secret = get('otp-secret').value;
+    const code = get('otp-code').value;
+    get('otp-secret').value = '';
+    get('otp-code').value = '';
+    await call('/admin/otp', {secret, code});
+    setStatus(await call('/admin/status'));
+    feedback('OTP 已通过学校校验并加密保存。');
+  });
+});
+get('forget-otp').addEventListener('click', () => run(async () => {
+  await call('/admin/otp/forget', {});
+  setStatus(await call('/admin/status'));
+}));
 
 get('generate-key').addEventListener('click', () => run(async () => {
   get('key').value = (await call('/admin/key', {})).key;
@@ -334,3 +398,7 @@ void run(async () => {
     get('admin-form').hidden = false;
   }
 });
+
+setInterval(() => {
+  if (!loading && get('admin-form').hidden) void call('/admin/status').then(setStatus).catch(() => {});
+}, 5000);

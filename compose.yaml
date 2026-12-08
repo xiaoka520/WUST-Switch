@@ -17,6 +17,7 @@ services:
       WS_API_PUBLIC_PORT: "${WS_API_HOST_PORT:-8765}"
     volumes:
       - wustswitch-data:/data
+      - wustswitch-credentials:/credentials
     healthcheck:
       test:
         - CMD
@@ -29,3 +30,4 @@ services:
 
 volumes:
   wustswitch-data:
+  wustswitch-credentials:

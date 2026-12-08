@@ -125,7 +125,7 @@ test('门户仍认为未登录时给出具体状态', async t => {
 
 test('HiAgent 和 aTrust 会话失效后可凭学校 CAS 会话自动恢复', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'wust-cas-renewal-test-'));
-  t.after(() => rm(directory, {recursive: true, force: true}));
+  t.after(async () => { await rm(directory, {recursive: true, force: true}); await rm(directory + '.credentials-key', {force: true}); });
   const jar = newJar();
   await jar.setCookie('CASTGC=fixture; Path=/; Secure', school);
   await savePrivate(join(directory, 'school-session.json'), {cookies: jar.serializeSync()});

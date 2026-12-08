@@ -86,12 +86,12 @@ test('通行密钥无需口令即可签名，并遵守学校的身份核验要�
 
 test('网关重启后能用已登记的通行密钥自动恢复会话', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'wust-passkey-test-'));
-  t.after(() => rm(directory, {recursive: true, force: true}));
+  t.after(async () => { await rm(directory, {recursive: true, force: true}); await rm(directory + '.credentials-key', {force: true}); });
   const challenge = Buffer.alloc(32, 11).toString('base64url');
   const {record} = createPasskey({rp: {id: 'auth.wust.edu.cn'}, user: {id: 'YWJj'},
     challenge, pubKeyCredParams: [{type: 'public-key', alg: -7}]});
   const file = join(directory, 'school-passkey.json');
-  await savePrivate(file, {...record, binding: {userID: 'fixture-user', deviceID: 'fixture-device'}});
+  await savePrivate(file, {...record, identity: {hiagentUserID: 'fixture-user'}, binding: {userID: 'fixture-user', deviceID: 'fixture-device'}});
   assert.equal((await stat(file)).mode & 0o777, 0o600);
 
   const login = school + '/authserver/login?service=' + encodeURIComponent('https://hiagent.wust.edu.cn/api/auth/callback');

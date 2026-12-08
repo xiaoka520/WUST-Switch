@@ -1,6 +1,6 @@
 # WUSTSwitch
 
-将武汉科技大学 HiAgent 的文本模型暴露为 OpenAI Chat Completions、Anthropic Messages 和 Gemini GenerateContent。Web UI 管理学校会话、查看模型和 token 配置、复制接口地址并试用请求。CLI 提供相同的连接和模型管理入口。
+将武汉科技大学 HiAgent 的文本模型暴露为 OpenAI Chat Completions、Anthropic Messages 和 Gemini GenerateContent。Web UI 管理学校会话、查看模型和 token 配置、复制接口地址。CLI 提供相同的连接和模型管理入口。
 
 ## 启动
 
@@ -13,7 +13,7 @@ npm start
 
 打开 [Web 面板](http://127.0.0.1:8766/)，用 `node src/cli.js admin-token` 获取管理令牌并解锁。其他设备可使用 `http://<宿主机地址>:8766/`。点「学校登录」，输入学校账号、密码，网关会尝试自动完成滑块校验。如果校验失败，按面板提示手动拖动滑块继续当前登录。若学校要求二次验证，请继续输入验证码。登录成功后，可以在面板查看模型，并点击「生成网关 API 密钥」。三个模型接口均使用这个密钥。
 
-如需登记学校通行密钥，请登录后点「登记通行密钥」，完成学校要求的验证码并设置保护私钥的口令。名称为 `WS` 加六位编码。学校会话可通过现有 CAS 会话自动续期；学校要求重新认证时，用已登记的通行密钥和口令登录。
+如需登记学校通行密钥，请登录后点「登记通行密钥」，完成学校要求的验证码。名称为 `WS` 加六位编码。网关先复用现有学校会话；需要重新认证时，优先使用与当前账号绑定的通行密钥静默登录。学校要求操作者核验或额外验证时，面板显示具体状态并允许人工继续。
 
 ### CLI
 
@@ -21,12 +21,21 @@ npm start
 node src/cli.js admin-token
 node src/cli.js login
 node src/cli.js status
+node src/cli.js cancel-login
+# 按需导入已在学校绑定的 OTP
+node src/cli.js otp
 node src/cli.js key
 node src/cli.js models
 node src/cli.js chat --model DeepSeek-V4.1-Flash '请只回复 OK'
 ```
 
-在交互终端运行 `login` 可直接输入学校账号、密码和二次验证码。`passkey` 引导完成学校通行密钥登记，登记后网关会尝试用它自动续期。`login --passkey` 可直接登录，无需设置或输入网关口令。学校要求额外身份验证时，在交互终端或面板按提示完成。旧版受口令加密的密钥需要在学校登录后重新登记。网关将新密钥保存到状态目录内的 `school-passkey.json`，文件权限为 `0600`。只有学校会话通过校验后，`key` 才生成或显示网关 API 密钥。CLI 与面板共用同一个会话和 API 密钥。
+在交互终端运行 `login` 可直接输入学校账号、密码和二次验证码。`passkey` 引导完成学校通行密钥登记，登记后网关会尝试用它自动续期。`login --passkey` 可直接登录，无需设置或输入网关口令。学校要求额外身份验证时，在交互终端或面板按提示完成。旧版软件密钥优先通过学校个人中心的设备归属核对迁移。若已有记录保存了 HiAgent 工作空间，首次通行密钥登录会以其中的用户 ID 为预期身份，确认一致后完成绑定。缺少可核对身份的旧密钥会提示重新登记。网关将通行密钥和学校 Cookie 以 AES-256-GCM 加密后保存，文件权限为 `0600`。主密钥自动生成于状态目录旁的 `.wustswitch.credentials-key`，也可用 `WS_CREDENTIAL_KEY_FILE` 指定独立文件，启动和续期均无需输入保护口令。只有学校会话通过校验后，`key` 才生成或显示网关 API 密钥。CLI 与面板共用同一个会话和 API 密钥。
+
+续期完成后会核对 HiAgent 用户 ID。显式登录其他账号时，会清理旧账号已绑定的本地通行密钥和 OTP。面板及 `status` 分别显示 CAS、aTrust 和 HiAgent 状态，业务服务故障保留学校凭据并按间隔重试。账密、滑块、二次验证及通行密钥登记任务具有有效期，可用面板「取消认证」或 `cancel-login` 取消。
+
+`logout` 退出学校会话并暂停后台自动登录，重启后仍保持退出状态。`login --passkey` 可重新启用。`logout --forget-passkey` 还会移除本地通行密钥和 OTP，学校端的设备登记可在个人中心管理。
+
+已有学校 OTP 可在面板或 `otp` 命令导入，需验证器中的六位动态码，并经学校个人中心确认后才加密保存。通行密钥登录遇到同账号的 OTP 二次验证时，网关最多尝试当前及前后一个时间步，失败后保留人工验证入口。`otp --remove` 移除本地 OTP。首次绑定 OTP 可在学校个人中心完成。
 
 | 环境变量 | 用途 |
 | --- | --- |
@@ -36,6 +45,7 @@ node src/cli.js chat --model DeepSeek-V4.1-Flash '请只回复 OK'
 | `WS_AUTH_TRACE=1` | 记录脱敏的学校认证跳转，仅含站点、路径、状态码、固定指令和 Cookie 数量 |
 | `WS_API_TRACE=1` | 记录工具解析失败类别、已声明的工具名和网关异常类型，便于排查调用失败 |
 | `WS_STATE_DIR` | 覆盖状态目录 `.wustswitch/` |
+| `WS_CREDENTIAL_KEY_FILE` | 凭据主密钥文件，标准 Base64 编码的 32 字节随机密钥。省略时自动生成，需与状态数据分别保存 |
 | `WS_WORKSPACE_ID` | 自动发现失败时指定 HiAgent 工作空间 ID |
 
 ## Docker Compose
@@ -55,7 +65,7 @@ docker compose exec -T wustswitch node src/cli.js models
 
 Compose 默认将 Web UI 发布到 `0.0.0.0:8766`，模型 API 发布到 `127.0.0.1:8765`。可用 `WS_WEB_HOST_PORT` 和 `WS_API_HOST_PORT` 分别覆盖宿主端口。若需要远程客户端直连 API，在 `.env` 设置 `WS_API_PUBLISH_HOST=0.0.0.0`，或为 API 配置 HTTPS 反向代理并设置 `WS_API_ORIGIN`。
 
-Web UI 经过公网访问时，请通过保留原始 Host 的 HTTPS 反向代理打开，学校账密与管理令牌均经该面板提交。命名卷 `wustswitch-data` 保存学校会话、通行密钥、面板管理令牌和模型 API 密钥。已有学校会话和模型 API 密钥可继续使用。
+Web UI 经过公网访问时，请通过保留原始 Host 的 HTTPS 反向代理打开，学校账密与管理令牌均经该面板提交。命名卷 `wustswitch-data` 保存加密的学校会话、通行密钥和 OTP，以及面板管理令牌和模型 API 密钥。独立命名卷 `wustswitch-credentials` 保存凭据主密钥。备份和恢复时需要同时保留这两个卷，并分别管理。也可将独立管理的主密钥挂载到 `/credentials/master-key`。已有明文学校凭据会自动迁移加密。
 
 排查 CAS 或 aTrust 登录时，可在部署目录运行 `WS_AUTH_TRACE=1 docker compose up -d --build`，重现后用 `docker compose logs wustswitch | grep '\[school-auth\]'` 查看脱敏跳转记录。
 

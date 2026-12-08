@@ -60,7 +60,13 @@ export async function fetchSchool(jar, address, options = {}) {
     else headers.delete('Cookie');
     let response;
     try { response = await fetch(url, {method, headers, body, redirect: 'manual', signal}); }
-    catch { throw new HttpError(502, '暂时无法连接学校服务'); }
+    catch {
+      options.signal?.throwIfAborted();
+      const error = new HttpError(timeout.aborted ? 504 : 502,
+        timeout.aborted ? '连接学校服务超时，请稍后重试' : '暂时无法连接学校服务');
+      error.authLayer = url.origin === trust ? 'atrust' : url.origin === hiagent ? 'hiagent' : 'cas';
+      throw error;
+    }
     const setCookies = response.headers.getSetCookie();
     for (const item of setCookies) await jar.setCookie(item, url.href, {ignoreError: true});
     const location = response.headers.get('location');
@@ -341,9 +347,9 @@ export async function hiAgentHeaders(jar, url) {
   return {'x-top-region': hiAgentRegion, ...(token ? {'x-csrf-token': token} : {})};
 }
 
-async function readHiAgentLogin(jar, referer) {
+async function readHiAgentLogin(jar, referer, signal) {
   const response = await fetchSchool(jar, hiagent + '/api/auth/checkLogin', {
-    headers: {Accept: 'application/json', Referer: referer, 'x-top-region': hiAgentRegion}
+    signal, headers: {Accept: 'application/json', Referer: referer, 'x-top-region': hiAgentRegion}
   });
   if ([401, 403].includes(response.status)) {
     await response.body?.cancel();
@@ -360,21 +366,21 @@ async function readHiAgentLogin(jar, referer) {
   return typeof user?.FakeToken === 'string' && user.FakeToken && user.ID ? user : null;
 }
 
-export async function establishHiAgentLogin(jar, referer) {
-  const existing = await readHiAgentLogin(jar, referer);
+export async function establishHiAgentLogin(jar, referer, {signal} = {}) {
+  const existing = await readHiAgentLogin(jar, referer, signal);
   if (existing) return existing;
 
   const redirectPath = new URL(market).pathname;
   const loginPage = hiagent + '/login?redirect_uri=' + encodeURIComponent(redirectPath);
-  const page = await fetchSchool(jar, loginPage, {headers: {Referer: referer}});
+  const page = await fetchSchool(jar, loginPage, {signal, headers: {Referer: referer}});
   await page.body?.cancel();
   if (!page.ok) throw new HttpError(503, `HiAgent 登录页无法打开（HTTP ${page.status}）`);
 
   const request = async (path, payload) => {
     const url = hiagent + path;
     const headers = {Accept: 'application/json', Referer: loginPage, ...await hiAgentHeaders(jar, url)};
-    const response = await fetchSchool(jar, url, payload === undefined ? {headers} : {
-      method: 'POST', headers: {...headers, Origin: hiagent, 'Content-Type': 'application/json'},
+    const response = await fetchSchool(jar, url, payload === undefined ? {signal, headers} : {
+      signal, method: 'POST', headers: {...headers, Origin: hiagent, 'Content-Type': 'application/json'},
       body: JSON.stringify(payload)
     });
     if (!response.ok || !response.headers.get('content-type')?.includes('json')) {
@@ -399,13 +405,13 @@ export async function establishHiAgentLogin(jar, referer) {
       entry.searchParams.get('service') !== hiAgentCASCallback) {
     throw new HttpError(502, 'HiAgent 未返回预期的学校 CAS 回调地址');
   }
-  const callback = await fetchSchool(jar, entry, {follow: true, headers: {Referer: loginPage}});
+  const callback = await fetchSchool(jar, entry, {signal, follow: true, headers: {Referer: loginPage}});
   const landed = new URL(callback.url);
   await callback.body?.cancel();
   if (!callback.ok || landed.origin !== hiagent) {
     throw new HttpError(503, 'aTrust 已通过，但学校未完成 HiAgent 的 CAS 回调');
   }
-  const user = await readHiAgentLogin(jar, landed.href);
+  const user = await readHiAgentLogin(jar, landed.href, signal);
   if (!user) throw new HttpError(503, 'HiAgent CAS 回调已返回，登录状态接口仍未确认会话');
   return user;
 }

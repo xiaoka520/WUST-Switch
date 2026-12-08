@@ -9,7 +9,7 @@ import { SchoolSession } from '../src/session.js';
 
 test('自动匹配失败后用手动滑块继续，学校校验通过前不会提交密码', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'wust-manual-slider-test-'));
-  t.after(() => rm(directory, {recursive: true, force: true}));
+  t.after(async () => { await rm(directory, {recursive: true, force: true}); await rm(directory + '.credentials-key', {force: true}); });
   const session = new SchoolSession(directory, 'WS ABC234');
   const secret = 'abcdefghijklmnop';
   const image = (width, height) => {

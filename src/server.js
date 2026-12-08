@@ -181,6 +181,8 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
         return json(response, 200, {models});
       }
       const actions = {
+        '/admin/otp': 'importOTP', '/admin/otp/forget': 'forgetOTP',
+        '/admin/login/cancel': 'cancelLogin', '/admin/logout': 'logout',
         '/admin/login': 'startLogin', '/admin/login/password': 'password', '/admin/login/code/send': 'sendCode',
         '/admin/login/code': 'verifyCode', '/admin/login/slider': 'submitSlider',
         '/admin/login/slider/refresh': 'refreshSlider', '/admin/passkey': 'preparePasskey', '/admin/passkey/code': 'passkeyCode',

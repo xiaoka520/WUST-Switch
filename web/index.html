@@ -68,6 +68,12 @@
               <button id="login" type="button" disabled>学校登录</button>
               <button id="passkey-login" class="secondary" type="button" hidden>通行密钥登录</button>
             </div>
+            <p id="auth-detail" aria-live="polite"></p>
+            <div class="actions">
+              <button id="cancel-login" class="secondary" type="button" hidden>取消认证</button>
+              <button id="logout" class="secondary" type="button" hidden>退出学校登录</button>
+              <button id="forget-passkey" class="secondary" type="button" hidden>退出并解绑本地凭据</button>
+            </div>
             <form id="school-password" hidden>
               <label for="username">学校账号</label>
               <input id="username" autocomplete="username" required>
@@ -105,6 +111,18 @@
                 <button id="generate-key" type="button">生成网关 API 密钥</button>
                 <button id="passkey" class="secondary" type="button">登记通行密钥</button>
               </div>
+              <details id="otp-settings">
+                <summary>自动 OTP 二次验证</summary>
+                <p id="otp-state"></p>
+                <form id="otp-form">
+                  <label for="otp-secret">已有学校 OTP 密钥或 otpauth 链接</label>
+                  <input id="otp-secret" type="password" autocomplete="off" required>
+                  <label for="otp-code">验证器中的六位 OTP</label>
+                  <input id="otp-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required>
+                  <div class="actions"><button type="submit">校验并保存 OTP</button>
+                    <button id="forget-otp" class="secondary" type="button" hidden>移除本地 OTP</button></div>
+                </form>
+              </details>
               <p id="credential" hidden>学校通行密钥名称 <code id="passkey-name"></code></p>
               <div class="key-output" id="key-output" hidden>
                 <label for="key">网关 API 密钥</label>
