@@ -11,7 +11,8 @@ import { gateway } from './server.js';
 
 const help = `WUSTSwitch
 
-  serve [--demo] [--port 8765]   启动网关和 Web UI
+  serve [--demo] [--port 8765] [--web-port 8766]   启动 API 和 Web UI
+  admin-token                   显示 Web UI 管理令牌
   key                           登录后生成并显示网关 API 密钥
   status                        查看当前上游与会话状态
   login [--passkey | --password] 学校登录，可选择通行密钥或账密
@@ -20,7 +21,7 @@ const help = `WUSTSwitch
   models                        列出模型及登记 token 限制
   chat --model ID [--stream] 文本   通过 OpenAI 格式试用网关
 
-  所有命令均可指定 --port，亦可用 WS_PORT。默认监听 127.0.0.1。
+  API 默认监听 127.0.0.1:8765，Web UI 默认监听 0.0.0.0:8766。
 `;
 
 function persistent(name, generate, directory) {
@@ -108,20 +109,39 @@ async function terminalEnroll(request, question) {
   console.log('学校通行密钥已登记 · ' + enrolled.label);
 }
 
+function portNumber(value, name) {
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(name + ' 须在 1 至 65535 之间');
+  return port;
+}
+
 async function main() {
   const {values, positionals} = parseArgs({allowPositionals: true, options: {
-    port: {type: 'string'}, demo: {type: 'boolean'}, stream: {type: 'boolean'},
+    port: {type: 'string'}, 'web-port': {type: 'string'}, demo: {type: 'boolean'}, stream: {type: 'boolean'},
     model: {type: 'string'}, passkey: {type: 'boolean'}, password: {type: 'boolean'}, help: {type: 'boolean', short: 'h'}
   }});
   const [command, ...rest] = positionals;
   if (values.help || !command) return console.log(help);
-  const port = Number(values.port ?? process.env.WS_PORT ?? '8765');
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('端口须在 1 至 65535 之间');
+  const port = portNumber(values.port ?? process.env.WS_API_PORT ?? process.env.WS_PORT ?? '8765', 'API 端口');
+  const webPort = portNumber(values['web-port'] ?? process.env.WS_WEB_PORT ?? '8766', 'Web UI 端口');
   const directory = resolve(process.env.WS_STATE_DIR || '.wustswitch');
   const adminToken = persistent('admin-token', () => randomBytes(32).toString('base64url'), directory);
-  const base = 'http://127.0.0.1:' + port;
+  if (command === 'admin-token') return console.log(adminToken);
+  const apiBase = 'http://127.0.0.1:' + port;
+  const webBase = 'http://127.0.0.1:' + webPort;
   if (command === 'serve') {
-    const bindHost = process.env.WS_BIND_HOST ?? '127.0.0.1';
+    if (port === webPort) throw new Error('API 和 Web UI 需要使用不同的端口');
+    const apiHost = process.env.WS_API_BIND_HOST ?? process.env.WS_BIND_HOST ?? '127.0.0.1';
+    const webHost = process.env.WS_WEB_BIND_HOST ?? '0.0.0.0';
+    const apiPublicPort = portNumber(process.env.WS_API_PUBLIC_PORT || port, 'API 对外端口');
+    let apiOrigin;
+    if (process.env.WS_API_ORIGIN) {
+      const url = new URL(process.env.WS_API_ORIGIN);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+        throw new Error('WS_API_ORIGIN 须为 HTTP(S) 源地址，不含路径或凭证');
+      }
+      apiOrigin = url.origin;
+    }
     const label = values.demo ? null : persistent('passkey-label', passkeyName, directory);
     const session = values.demo ? null : new SchoolSession(directory, label);
     const agent = session ? new HiAgent(session) : new DemoAgent();
@@ -143,18 +163,30 @@ async function main() {
         return listedKey;
       }
     };
-    const server = gateway({agent, schoolSession: session, keys, adminToken, label});
-    server.listen(port, bindHost);
-    server.on('error', error => { console.error(error.message); process.exitCode = 1; });
-    server.on('listening', () => console.log('WUSTSwitch · ' + base + (values.demo ? ' · 演示模式' : ' · HiAgent')));
+    const options = {agent, schoolSession: session, keys, adminToken, label, apiOrigin, apiPublicPort};
+    const api = gateway({...options, listener: 'api'});
+    const web = gateway({...options, listener: 'web'});
+    const close = () => {
+      for (const server of [api, web]) {
+        server.close();
+        server.closeAllConnections();
+      }
+    };
+    try {
+      await Promise.all([[api, port, apiHost], [web, webPort, webHost]].map(([server, number, host]) =>
+        new Promise((resolve, reject) => {
+          server.once('error', reject);
+          server.listen(number, host, resolve);
+        })));
+    } catch (error) { close(); throw error; }
+    console.log('WUSTSwitch API · ' + apiBase + '\nWUSTSwitch Web UI · ' + webBase);
     if (session) session.ready.then(() => { if (session.status === 'restoring') void session.renew(); }).catch(error => console.error(error.message));
     const timer = session && setInterval(() => agent.check(), 3 * 60_000);
     timer?.unref();
     for (const signal of ['SIGINT', 'SIGTERM']) {
       process.once(signal, async () => {
         clearInterval(timer);
-        server.close();
-        server.closeAllConnections();
+        close();
       });
     }
     return;
@@ -167,7 +199,7 @@ async function main() {
       if (!saved?.key) throw new Error('请先登录，再运行 key 生成网关 API 密钥');
       headers.Authorization = 'Bearer ' + saved.key;
     }
-    const response = await fetch(base + path, {
+    const response = await fetch((path.startsWith('/admin/') ? webBase : apiBase) + path, {
       method: body === undefined ? 'GET' : 'POST',
       headers,
       body: body === undefined ? undefined : JSON.stringify(body)
@@ -183,7 +215,7 @@ async function main() {
     const state = await requestJSON(request, '/admin/status');
     if (command === 'passkey' && state.state !== 'ready') throw new Error('请先登录学校');
     if (!process.stdin.isTTY || !process.stdout.isTTY) {
-      console.log(command === 'login' ? '在面板完成学校登录：' + base : '在面板登记学校通行密钥：' + base);
+      console.log(command === 'login' ? '在面板完成学校登录：' + webBase : '在面板登记学校通行密钥：' + webBase);
     } else if (command === 'login') {
       if (state.state === 'ready') console.log('学校会话可用。运行 key 生成网关 API 密钥。');
       else await terminalAuth(question => terminalLogin(request, question, !values.password && (values.passkey || state.passkeyRegistered)));

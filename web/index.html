@@ -19,7 +19,7 @@
         <h1>模型网关</h1>
         <p>查看校园模型、管理学校会话，并通过 OpenAI、Anthropic 或 Gemini 接口调用模型。</p>
       </div>
-      <div class="hero-address"><label>网关地址</label><code id="address"></code></div>
+      <div class="hero-address"><label>Web UI 地址</label><code id="address"></code></div>
     </section>
 
     <div class="layout">
@@ -54,50 +54,60 @@
       <div class="column">
         <section class="card connection">
           <h2>连接管理</h2>
-          <div class="label-row"><span>学校会话</span><span id="school-state">正在检查</span></div>
-          <div class="actions">
-            <button id="login" type="button" disabled>学校登录</button>
-            <button id="passkey-login" class="secondary" type="button" hidden>通行密钥登录</button>
-          </div>
-          <form id="school-password" hidden>
-            <label for="username">学校账号</label>
-            <input id="username" autocomplete="username" required>
-            <label for="school-secret">学校密码</label>
-            <input id="school-secret" type="password" autocomplete="current-password" required>
-            <button id="submit-password" type="submit">登录学校</button>
-          </form>
-          <form id="mfa" hidden>
-            <label for="mfa-mode">学校二次验证</label>
-            <select id="mfa-mode"></select>
-            <div class="form-row"><input id="mfa-code" inputmode="numeric" autocomplete="one-time-code" placeholder="验证码" required>
-              <button id="send-code" class="secondary" type="button">获取验证码</button></div>
-            <button type="submit">验证并登录</button>
-          </form>
-          <form id="passkey-form" hidden>
-            <label for="pin">通行密钥口令</label>
-            <input id="pin" type="password" autocomplete="off" minlength="12" maxlength="128" required>
-            <div id="enrollment-fields" hidden>
-              <label for="pin-confirm">确认通行密钥口令</label>
-              <input id="pin-confirm" type="password" autocomplete="off">
-              <div id="registration-verification" hidden>
-                <label for="registration-mode">登记验证方式</label><select id="registration-mode"></select>
-                <div class="form-row"><input id="registration-code" inputmode="numeric" autocomplete="one-time-code" placeholder="验证码">
-                  <button class="secondary" id="registration-send" type="button">获取验证码</button></div>
-              </div>
+          <form id="admin-form" hidden>
+            <label for="admin-token">面板管理令牌</label>
+            <div class="form-row">
+              <input id="admin-token" type="password" autocomplete="current-password" required>
+              <button type="submit">解锁面板</button>
             </div>
-            <button id="passkey-submit" type="submit">通行密钥登录</button>
+            <p>在服务端运行 <code>node src/cli.js admin-token</code> 获取令牌。</p>
           </form>
-          <section id="connected-actions" class="school" hidden>
+          <div id="school-controls" hidden>
+            <div class="label-row"><span>学校会话</span><span id="school-state">正在检查</span></div>
             <div class="actions">
-              <button id="generate-key" type="button">生成网关 API 密钥</button>
-              <button id="passkey" class="secondary" type="button">登记通行密钥</button>
+              <button id="login" type="button" disabled>学校登录</button>
+              <button id="passkey-login" class="secondary" type="button" hidden>通行密钥登录</button>
             </div>
-            <p id="credential" hidden>学校通行密钥名称 <code id="passkey-name"></code></p>
-            <div class="key-output" id="key-output" hidden>
-              <label for="key">网关 API 密钥</label>
-              <div class="form-row"><input id="key" type="password" readonly><button id="copy-key" type="button" class="secondary">复制密钥</button></div>
-            </div>
-          </section>
+            <form id="school-password" hidden>
+              <label for="username">学校账号</label>
+              <input id="username" autocomplete="username" required>
+              <label for="school-secret">学校密码</label>
+              <input id="school-secret" type="password" autocomplete="current-password" required>
+              <button id="submit-password" type="submit">登录学校</button>
+            </form>
+            <form id="mfa" hidden>
+              <label for="mfa-mode">学校二次验证</label>
+              <select id="mfa-mode"></select>
+              <div class="form-row"><input id="mfa-code" inputmode="numeric" autocomplete="one-time-code" placeholder="验证码" required>
+                <button id="send-code" class="secondary" type="button">获取验证码</button></div>
+              <button type="submit">验证并登录</button>
+            </form>
+            <form id="passkey-form" hidden>
+              <label for="pin">通行密钥口令</label>
+              <input id="pin" type="password" autocomplete="off" minlength="12" maxlength="128" required>
+              <div id="enrollment-fields" hidden>
+                <label for="pin-confirm">确认通行密钥口令</label>
+                <input id="pin-confirm" type="password" autocomplete="off">
+                <div id="registration-verification" hidden>
+                  <label for="registration-mode">登记验证方式</label><select id="registration-mode"></select>
+                  <div class="form-row"><input id="registration-code" inputmode="numeric" autocomplete="one-time-code" placeholder="验证码">
+                    <button class="secondary" id="registration-send" type="button">获取验证码</button></div>
+                </div>
+              </div>
+              <button id="passkey-submit" type="submit">通行密钥登录</button>
+            </form>
+            <section id="connected-actions" class="school" hidden>
+              <div class="actions">
+                <button id="generate-key" type="button">生成网关 API 密钥</button>
+                <button id="passkey" class="secondary" type="button">登记通行密钥</button>
+              </div>
+              <p id="credential" hidden>学校通行密钥名称 <code id="passkey-name"></code></p>
+              <div class="key-output" id="key-output" hidden>
+                <label for="key">网关 API 密钥</label>
+                <div class="form-row"><input id="key" type="password" readonly><button id="show-key" type="button" class="secondary">显示</button><button id="copy-key" type="button" class="secondary">复制密钥</button></div>
+              </div>
+            </section>
+          </div>
           <p id="feedback" class="feedback" aria-live="polite"></p>
         </section>
 

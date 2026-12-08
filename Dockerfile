@@ -7,9 +7,9 @@ COPY src ./src
 COPY web ./web
 
 ENV WS_STATE_DIR=/data \
-    WS_BIND_HOST=0.0.0.0 \
+    WS_API_BIND_HOST=0.0.0.0 \
     WS_PORT=8765
 
 USER node
-EXPOSE 8765
+EXPOSE 8765 8766
 CMD ["node", "src/cli.js", "serve"]

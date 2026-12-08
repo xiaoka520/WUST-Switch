@@ -43,26 +43,35 @@ function browserFixture() {
 
 test('HiAgent 网关通过三种协议处理模型目录、文本和 SSE', async t => {
   const browser = browserFixture();
-  const server = gateway({agent: new HiAgent(browser), schoolSession: browser, key, label: 'WS ABC234'});
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  const config = {agent: new HiAgent(browser), schoolSession: browser, key, label: 'WS ABC234'};
+  const server = gateway(config);
+  const web = gateway({...config, listener: 'web', apiOrigin: 'https://api.example.test'});
+  t.after(() => { for (const s of [server, web]) { s.closeAllConnections(); s.close(); } });
+  await Promise.all([server, web].map(s => {
+    s.listen(0, '127.0.0.1');
+    return once(s, 'listening');
+  }));
   const host = 'http://127.0.0.1:' + server.address().port;
 
-  function request(path, body, headers = {Authorization: 'Bearer ' + key}) {
-    return fetch(host + path, {method: body === undefined ? 'GET' : 'POST',
+  const webHost = 'http://127.0.0.1:' + web.address().port;
+  function request(path, body, headers = {Authorization: 'Bearer ' + key}, destination = host) {
+    return fetch(destination + path, {method: body === undefined ? 'GET' : 'POST',
       headers: {'Content-Type': 'application/json', ...headers},
       body: body === undefined ? undefined : JSON.stringify(body)});
   }
 
   const unauthorized = await request('/v1/models', undefined, {});
   assert.equal(unauthorized.status, 401);
-  const forged = await request('/admin/status', undefined, {Authorization: 'Bearer ' + key, Origin: 'https://example.com'});
+  const forged = await request('/admin/status', undefined, {Authorization: 'Bearer ' + key, Origin: 'https://example.com'}, webHost);
   assert.equal(forged.status, 403);
-  const panel = await request('/', undefined, {});
+  const panel = await request('/', undefined, {Host: 'panel.example.test:8766'}, webHost);
   assert.match(await panel.text(), /模型网关/);
 
-  const visible = await (await request('/admin/models')).json();
+  assert.equal((await request('/', undefined, {})).status, 404);
+  assert.equal((await request('/admin/status')).status, 404);
+  assert.equal((await request('/v1/models', undefined, undefined, webHost)).status, 404);
+  assert.equal((await (await request('/admin/info', undefined, {}, webHost)).json()).apiOrigin, 'https://api.example.test');
+  const visible = await (await request('/admin/models', undefined, undefined, webHost)).json();
   assert.equal(visible.models[0].context, 1_024_000);
   assert.equal(visible.models[0].output, 384_000);
   assert.equal((await (await request('/v1/models')).json()).data[0].id, model);

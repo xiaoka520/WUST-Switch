@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { request } from 'node:http';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -18,15 +19,33 @@ test('同一管理会话先登录再签发网关密钥', async t => {
     async digest() { return issued && createHash('sha256').update(issued).digest(); },
     async issue() { issued ??= 'ws_fixture'; return issued; }
   };
-  const agent = {async models() { return [{id: 'fixture', name: '模拟模型'}]; }};
-  const service = gateway({agent, schoolSession, keys, adminToken: 'local-admin', label: 'WS ABC234'});
+  const agent = {
+    async models() { return [{id: 'fixture', name: '模拟模型'}]; },
+    async *generate() { yield {text: '试用结果'}; yield {finish: 'stop'}; }
+  };
+  const service = gateway({agent, schoolSession, keys, adminToken: 'local-admin', listener: 'web', label: 'WS ABC234'});
   t.after(() => { service.closeAllConnections(); service.close(); });
   service.listen(0, '127.0.0.1');
   await once(service, 'listening');
   const host = 'http://127.0.0.1:' + service.address().port;
-  const bootstrap = await fetch(host + '/admin/bootstrap');
-  assert.match(bootstrap.headers.get('set-cookie'), /HttpOnly; SameSite=Strict/);
-  const cookie = bootstrap.headers.get('set-cookie').split(';')[0];
+  const panelHost = 'gateway.example.test:8766';
+  const authenticate = (token, origin = 'https://' + panelHost) => new Promise((resolve, reject) => {
+    const call = request(host + '/admin/bootstrap', {
+      method: 'POST', headers: {Host: panelHost, Origin: origin, 'Content-Type': 'application/json'}
+    }, response => {
+      response.resume();
+      response.once('end', () => resolve(response));
+    });
+    call.once('error', reject);
+    call.end(JSON.stringify({token}));
+  });
+  assert.equal((await fetch(host + '/admin/bootstrap')).headers.get('set-cookie'), null);
+  assert.equal((await authenticate('wrong')).statusCode, 401);
+  assert.equal((await authenticate('local-admin', 'https://example.org')).statusCode, 403);
+  const bootstrap = (await authenticate('local-admin')).headers['set-cookie'][0];
+  assert.match(bootstrap, /HttpOnly; SameSite=Strict; Path=\/admin; Secure/);
+  assert.doesNotMatch(bootstrap, /local-admin/);
+  const cookie = bootstrap.split(';')[0];
   const post = (route, headers = {}) => fetch(host + route, {method: 'POST',
     headers: {cookie, 'Content-Type': 'application/json', ...headers}, body: '{}'});
   assert.equal((await post('/admin/key')).status, 403);
@@ -36,7 +55,10 @@ test('同一管理会话先登录再签发网关密钥', async t => {
   assert.equal((await (await post('/admin/login/password')).json()).state, 'ready');
   assert.equal((await (await post('/admin/key')).json()).key, 'ws_fixture');
   assert.equal((await (await post('/admin/key')).json()).key, 'ws_fixture');
-  assert.equal((await fetch(host + '/v1/models', {headers: {Authorization: 'Bearer ws_fixture'}})).status, 200);
+  const trial = await fetch(host + '/admin/test/v1/chat/completions', {method: 'POST',
+    headers: {cookie, 'Content-Type': 'application/json'},
+    body: JSON.stringify({model: 'fixture', messages: [{role: 'user', content: '试用'}]})});
+  assert.equal((await trial.json()).choices[0].message.content, '试用结果');
   assert.equal((await fetch(host + '/admin/status', {headers: {Authorization: 'Bearer ws_fixture'}})).status, 401);
 });
 

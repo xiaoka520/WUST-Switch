@@ -8,9 +8,12 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      - "127.0.0.1:${WS_HOST_PORT:-8766}:8765"
+      - "${WS_WEB_PUBLISH_HOST:-0.0.0.0}:${WS_WEB_HOST_PORT:-${WS_HOST_PORT:-8766}}:8766"
+      - "${WS_API_PUBLISH_HOST:-127.0.0.1}:${WS_API_HOST_PORT:-8765}:8765"
     environment:
       WS_WORKSPACE_ID: "${WS_WORKSPACE_ID:-}"
+      WS_API_ORIGIN: "${WS_API_ORIGIN:-}"
+      WS_API_PUBLIC_PORT: "${WS_API_HOST_PORT:-8765}"
     volumes:
       - wustswitch-data:/data
     healthcheck:
@@ -18,7 +21,7 @@ services:
         - CMD
         - node
         - -e
-        - "fetch('http://127.0.0.1:8765/').then(r => { if (!r.ok) throw Error(r.status); }).catch(() => process.exitCode = 1)"
+        - "Promise.all([fetch('http://127.0.0.1:8766/'), fetch('http://127.0.0.1:8765/v1/models')]).then(([web, api]) => { if (!web.ok || ![200, 401, 503].includes(api.status)) process.exitCode = 1; }).catch(() => process.exitCode = 1)"
       interval: 30s
       timeout: 5s
       retries: 3

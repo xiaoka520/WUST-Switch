@@ -1,6 +1,7 @@
 const get = id => document.getElementById(id);
 const base = location.origin;
 get('address').textContent = base;
+let apiBase;
 let mode;
 let ready = false;
 let key = '';
@@ -21,7 +22,7 @@ const schoolStates = {stopped: '等待学校登录', ready: '会话可用', rest
 function choose(format) {
   active = format;
   const spec = formats[format];
-  get('endpoint').textContent = base + spec.base;
+  get('endpoint').textContent = apiBase ? apiBase + spec.base : '正在读取 API 地址';
   get('method').textContent = spec.method + ' · ' + spec.header;
   for (const tab of document.querySelectorAll('[data-format]')) tab.setAttribute('aria-pressed', String(tab.dataset.format === active));
 }
@@ -34,6 +35,7 @@ function feedback(message = '', error = false) {
 }
 
 function toggle() {
+  get('copy').disabled = !apiBase;
   get('login').disabled = loading || mode !== 'hiagent';
   get('refresh').disabled = loading || !ready;
   get('generate-key').disabled = loading || !ready;
@@ -60,15 +62,13 @@ function setStatus(result) {
   toggle();
 }
 
-async function call(path, body, header) {
+async function call(path, body) {
   const headers = {};
-  if (header) headers[header] = header === 'Authorization' ? 'Bearer ' + key : key;
-  if (header === 'x-api-key') headers['anthropic-version'] = '2023-06-01';
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const response = await fetch(path, {method: body === undefined ? 'GET' : 'POST', headers,
     body: body === undefined ? undefined : JSON.stringify(body)});
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error?.message ?? '网关请求失败');
+  if (!response.ok) throw Object.assign(new Error(result.error?.message ?? '网关请求失败'), {status: response.status});
   return result;
 }
 
@@ -219,6 +219,11 @@ async function copy(value, button, title) {
   } catch { feedback('浏览器没有复制权限。', true); }
 }
 get('copy').addEventListener('click', () => copy(get('endpoint').textContent, get('copy'), '复制'));
+get('show-key').addEventListener('click', () => {
+  const field = get('key');
+  field.type = field.type === 'password' ? 'text' : 'password';
+  get('show-key').textContent = field.type === 'text' ? '隐藏' : '显示';
+});
 get('copy-key').addEventListener('click', () => copy(key, get('copy-key'), '复制密钥'));
 
 get('test').addEventListener('submit', event => {
@@ -232,22 +237,48 @@ get('test').addEventListener('submit', event => {
     try {
       const messages = [{role: 'user', content: text}];
       if (active === 'anthropic') {
-        const data = await call('/v1/messages', {model, messages, max_tokens: 512}, 'x-api-key');
+        const data = await call('/admin/test/v1/messages', {model, messages, max_tokens: 512});
         output.textContent = data.content.map(item => item.text ?? '').join('');
       } else if (active === 'gemini') {
-        const data = await call('/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
+        const data = await call('/admin/test/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
           contents: [{role: 'user', parts: [{text}]}], generationConfig: {maxOutputTokens: 512}
-        }, 'x-goog-api-key');
+        });
         output.textContent = data.candidates[0].content.parts.map(part => part.text).join('');
       } else {
-        const data = await call('/v1/chat/completions', {model, messages, max_completion_tokens: 512}, 'Authorization');
+        const data = await call('/admin/test/v1/chat/completions', {model, messages, max_completion_tokens: 512});
         output.textContent = data.choices[0].message.content;
       }
     } catch (error) { output.textContent = error.message; }
   });
 });
-void run(async () => {
-  await call('/admin/bootstrap');
-  setStatus(await call('/admin/status'));
+async function loadPanel() {
+  const status = await call('/admin/status');
+  get('admin-form').hidden = true;
+  get('school-controls').hidden = false;
+  setStatus(status);
   if (ready) renderModels((await call('/admin/models')).models);
+}
+get('admin-form').addEventListener('submit', event => {
+  event.preventDefault();
+  void run(async () => {
+    const field = get('admin-token');
+    const token = field.value.trim();
+    field.value = '';
+    await call('/admin/bootstrap', {token});
+    await loadPanel();
+  });
+});
+void run(async () => {
+  const info = await call('/admin/info');
+  const fallback = new URL(base);
+  fallback.protocol = 'http:';
+  fallback.port = info.apiPublicPort;
+  apiBase = info.apiOrigin || fallback.origin;
+  choose(active);
+  try { await loadPanel(); }
+  catch (error) {
+    if (error.status !== 401) throw error;
+    get('status').lastChild.textContent = '面板未解锁';
+    get('admin-form').hidden = false;
+  }
 });

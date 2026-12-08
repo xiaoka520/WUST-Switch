@@ -11,13 +11,14 @@ npm ci
 npm start
 ```
 
-打开 [本机面板](http://127.0.0.1:8765/)。点「学校登录」，输入学校账号、密码，网关会自动完成滑块校验。若学校要求二次验证，请继续输入验证码。登录成功后，可以在面板查看模型，并点击「生成网关 API 密钥」。三个模型接口均使用这个密钥。
+打开 [Web 面板](http://127.0.0.1:8766/)，用 `node src/cli.js admin-token` 获取管理令牌并解锁。其他设备可使用 `http://<宿主机地址>:8766/`。点「学校登录」，输入学校账号、密码，网关会自动完成滑块校验。若学校要求二次验证，请继续输入验证码。登录成功后，可以在面板查看模型，并点击「生成网关 API 密钥」。三个模型接口均使用这个密钥。
 
 如需登记学校通行密钥，请登录后点「登记通行密钥」，完成学校要求的验证码并设置保护私钥的口令。名称为 `WS` 加六位编码。学校会话可通过现有 CAS 会话自动续期；学校要求重新认证时，用已登记的通行密钥和口令登录。
 
 ### CLI
 
 ```sh
+node src/cli.js admin-token
 node src/cli.js login
 node src/cli.js status
 node src/cli.js key
@@ -29,8 +30,9 @@ node src/cli.js chat --model DeepSeek-V4.1-Flash --stream '请只回复 OK'
 
 | 环境变量 | 用途 |
 | --- | --- |
-| `WS_PORT` | 覆盖默认端口 8765 |
-| `WS_BIND_HOST` | 网关监听地址，默认 `127.0.0.1`，容器内为 `0.0.0.0` |
+| `WS_API_PORT` / `WS_API_BIND_HOST` | 模型 API 端口和监听地址，默认 `127.0.0.1:8765` |
+| `WS_WEB_PORT` / `WS_WEB_BIND_HOST` | Web UI 端口和监听地址，默认 `0.0.0.0:8766` |
+| `WS_API_ORIGIN` | 面板展示的 API 地址，可填 API 的 HTTPS 反代地址，例如 `https://api.example.com` |
 | `WS_STATE_DIR` | 覆盖状态目录 `.wustswitch/` |
 | `WS_WORKSPACE_ID` | 自动发现失败时指定 HiAgent 工作空间 ID |
 
@@ -38,17 +40,20 @@ node src/cli.js chat --model DeepSeek-V4.1-Flash --stream '请只回复 OK'
 
 ```sh
 docker compose up -d --build
+docker compose exec -T wustswitch node src/cli.js admin-token
 docker compose exec wustswitch node src/cli.js login
 ```
 
-打开 [Docker 版面板](http://127.0.0.1:8766/) 完成学校登录。之后在面板生成密钥，或使用 CLI：
+打开 [Web 面板](http://127.0.0.1:8766/) 或 `http://<Docker 宿主机地址>:8766/`，输入上面查到的管理令牌并完成学校登录。之后在面板生成 API 密钥，也可运行 CLI。
 
 ```sh
 docker compose exec -T wustswitch node src/cli.js key
 docker compose exec -T wustswitch node src/cli.js models
 ```
 
-宿主端口可用 `WS_HOST_PORT` 覆盖。远程部署可用 SSH 转发宿主机回环端口，例如 `ssh -L 8766:127.0.0.1:8766 <Docker 宿主机>`。命名卷 `wustswitch-data` 保存学校会话、加密后的通行密钥和网关密钥。旧版 Chromium 登录资料不会导入，升级后请在面板登录一次。
+Compose 默认将 Web UI 发布到 `0.0.0.0:8766`，模型 API 发布到 `127.0.0.1:8765`。可用 `WS_WEB_HOST_PORT` 和 `WS_API_HOST_PORT` 分别覆盖宿主端口。若需要远程客户端直连 API，在 `.env` 设置 `WS_API_PUBLISH_HOST=0.0.0.0`，或为 API 配置 HTTPS 反向代理并设置 `WS_API_ORIGIN`。面板内「快速试用」通过管理会话执行，API 仅监听回环时仍可用。
+
+Web UI 经过公网访问时，请通过保留原始 Host 的 HTTPS 反向代理打开，学校账密与管理令牌均经该面板提交。命名卷 `wustswitch-data` 保存学校会话、通行密钥、面板管理令牌和模型 API 密钥。已有学校会话和模型 API 密钥可继续使用。
 
 ## API
 
@@ -77,6 +82,8 @@ OpenAI 和 Anthropic 设定 `"stream": true` 可使用 SSE。OpenAI 可在 `stre
 
 ```sh
 node src/cli.js serve --demo
+# 在另一个终端运行下列命令
+node src/cli.js key
 node src/cli.js chat --model demo-chat --stream '你好'
 npm test
 ```

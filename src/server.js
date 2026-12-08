@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -78,9 +78,18 @@ async function* withStops(events, stops) {
 
 function safeURL(request) {
   const host = request.headers.host ?? '';
-  if (!/^(?:localhost|127\.0\.0\.1)(?::[0-9]+)?$/.test(host)) throw new HttpError(403, '请从本机打开网关');
-  const base = new URL('http://' + host);
-  if (request.headers.origin && request.headers.origin !== base.origin) throw new HttpError(403, '跨站请求已拒绝');
+  if (!/^(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::[0-9]+)?$/i.test(host)) throw new HttpError(400, '无效的服务器地址');
+  let base, origin;
+  try {
+    base = new URL('http://' + host);
+    if (request.headers.origin) origin = new URL(request.headers.origin);
+  } catch { throw new HttpError(403, '请求来源无效'); }
+  if (request.headers['sec-fetch-site'] === 'cross-site' ||
+      (origin && (!['http:', 'https:'].includes(origin.protocol) ||
+        origin.origin !== request.headers.origin ||
+        new URL(origin.protocol + '//' + host).host !== origin.host))) {
+    throw new HttpError(403, '跨站请求已拒绝');
+  }
   if (!request.url?.startsWith('/') || request.url.startsWith('//')) throw new HttpError(400, '无效请求地址');
   const url = new URL(request.url, base);
   if (url.origin !== base.origin) throw new HttpError(400, '无效请求地址');
@@ -100,9 +109,11 @@ function formatError(response, format, status, message) {
   response.end(event + 'data: ' + JSON.stringify(errorBody(format, status, message)) + '\n\n');
 }
 
-export function gateway({agent, schoolSession, key, keys, adminToken, label}) {
+export function gateway({agent, schoolSession, key, keys, adminToken, label, listener = 'api', apiOrigin, apiPublicPort}) {
   const upstream = schoolSession;
   const adminHash = adminToken && hash(adminToken);
+  const webSession = adminToken && createHmac('sha256', adminToken).update('wustswitch-web-session').digest('base64url');
+  const webHash = webSession && hash(webSession);
   const matchSecret = (value, digest) => typeof value === 'string' && digest && timingSafeEqual(hash(value), digest);
   return createServer(async (request, response) => {
     let format = 'openai';
@@ -115,10 +126,18 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label}) {
     response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
     try {
       const url = safeURL(request);
-      const path = url.pathname;
+      const isAdmin = url.pathname.startsWith('/admin/');
+      const isTest = listener === 'web' && url.pathname.startsWith('/admin/test/');
+      const path = isTest ? url.pathname.slice('/admin/test'.length) : url.pathname;
       const method = request.method;
       format = formatFor(path, request.headers);
-      if (method === 'GET' && pages.has(path)) {
+      const isPage = pages.has(path);
+      if (isTest && !/^\/(?:v1|v1beta)\//.test(path)) throw new HttpError(404, '无效的试用端点');
+      if ((listener === 'api' && (isAdmin || isPage)) ||
+          (listener === 'web' && !isAdmin && !isPage)) {
+        throw new HttpError(404, '此端口未提供该端点');
+      }
+      if (!isAdmin && method === 'GET' && isPage) {
         const [file, type] = pages.get(path);
         const body = await readFile(new URL('../web/' + file, import.meta.url));
         response.writeHead(200, {'Content-Type': type + '; charset=utf-8'});
@@ -126,10 +145,12 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label}) {
         return;
       }
 
-      const isAdmin = path.startsWith('/admin/');
-      if (path === '/admin/bootstrap' && method === 'GET' && adminToken) {
-        if (request.headers['sec-fetch-site'] === 'cross-site') throw new HttpError(403, '跨站请求已拒绝');
-        response.setHeader('Set-Cookie', 'ws_admin=' + adminToken + '; HttpOnly; SameSite=Strict; Path=/admin');
+      if (path === '/admin/info' && method === 'GET') return json(response, 200, {apiOrigin, apiPublicPort});
+      if (path === '/admin/bootstrap' && method === 'POST' && adminToken) {
+        const input = await readBody(request);
+        if (!matchSecret(input?.token, adminHash)) throw new HttpError(401, '面板管理令牌无效');
+        const secure = request.socket.encrypted || request.headers.origin?.startsWith('https://');
+        response.setHeader('Set-Cookie', 'ws_admin=' + webSession + '; HttpOnly; SameSite=Strict; Path=/admin' + (secure ? '; Secure' : ''));
         return json(response, 200, {});
       }
       const supplied = request.headers.authorization?.match(/^Bearer (.+)$/i)?.[1] ??
@@ -137,7 +158,7 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label}) {
       const expected = keys ? await keys.digest() : key && hash(key);
       if (isAdmin && adminHash) {
         const cookieToken = request.headers.cookie?.split(/;\s*/).find(item => item.startsWith('ws_admin='))?.slice(9);
-        if (!matchSecret(request.headers['x-ws-admin'], adminHash) && !matchSecret(cookieToken, adminHash)) {
+        if (!matchSecret(request.headers['x-ws-admin'], adminHash) && !matchSecret(cookieToken, webHash)) {
           throw new HttpError(401, '请先打开网关管理面板');
         }
       } else if (!matchSecret(supplied, expected)) {
@@ -173,7 +194,7 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label}) {
       if (method === 'GET' && path === '/admin/models') {
         return json(response, 200, {models: await agent.models({signal})});
       }
-      if (method === 'GET' && ['/v1/models', '/openai/v1/models', '/anthropic/v1/models', '/v1beta/models'].includes(path)) {
+      if (!isTest && method === 'GET' && ['/v1/models', '/openai/v1/models', '/anthropic/v1/models', '/v1beta/models'].includes(path)) {
         return json(response, 200, modelList(format, await agent.models({signal})));
       }
 
@@ -184,6 +205,7 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label}) {
         try { routeModel = match ? decodeURIComponent(match[1]) : undefined; }
         catch { throw new HttpError(400, '模型标识格式无效'); }
         const routeStream = match?.[2] === 'streamGenerateContent';
+        if (isTest && !expected) throw new HttpError(403, '请先生成网关 API 密钥');
         const input = normalize(format, await readBody(request), routeModel, routeStream);
         const result = output(format, input.model);
         const source = await agent.generate(input, signal);
