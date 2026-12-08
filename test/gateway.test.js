@@ -80,16 +80,17 @@ test('HiAgent 网关通过三种协议处理模型目录、文本和 SSE', async
   assert.equal((await (await request('/v1beta/models')).json()).models[0].name, 'models/' + model);
 
   const input = {model, messages: [{role: 'system', content: '简短回答'}, {role: 'user', content: '你好'}]};
-  const ordinary = await (await request('/v1/chat/completions', {...input, max_completion_tokens: 32, stop: ['！再']})).json();
+  const ordinary = await (await request('/v1/chat/completions', {...input, stream: false, max_completion_tokens: 32, stop: ['！再']})).json();
   assert.equal(ordinary.choices[0].message.content, '你好');
   const update = commands.find(command => command.action === 'UpdateModelUserSettings');
   assert.deepEqual(JSON.parse(update.body.UserSettings).map(item => item.Value), ['32', '简短回答', 'low']);
   assert.equal(commands.find(command => command.action === 'Chat').body.MessageID, 'message');
 
   const tools = [{type: 'function', function: {name: 'lookup', parameters: {type: 'object'}}}];
-  const openStream = await request('/v1/chat/completions', {...input, stream: true, stream_options: {include_usage: true},
+  const openStream = await request('/v1/chat/completions', {...input, stream_options: {include_usage: true},
     store: false, tools, tool_choice: 'auto', reasoning_effort: 'high'});
   assert.equal(openStream.status, 200);
+  assert.match(openStream.headers.get('content-type'), /^text\/event-stream/);
   const openFrames = await openStream.text();
   assert.match(openFrames, /"content":"你好！"/);
   assert.match(openFrames, /"total_tokens":14/);
@@ -98,15 +99,16 @@ test('HiAgent 网关通过三种协议处理模型目录、文本和 SSE', async
   assert.equal(JSON.parse(lastUpdate.body.UserSettings).find(setting => setting.Name === 'reasoning_effort').Value, 'high');
   const unsupportedEffort = await request('/v1/chat/completions', {...input, reasoning_effort: 'medium'});
   assert.equal(unsupportedEffort.status, 200);
-  await unsupportedEffort.json();
+  await unsupportedEffort.text();
   const fallback = commands.filter(command => command.action === 'UpdateModelUserSettings').at(-1);
   assert.equal(JSON.parse(fallback.body.UserSettings).find(setting => setting.Name === 'reasoning_effort').Value, 'low');
 
   const anth = {model, messages: [{role: 'user', content: [{type: 'text', text: '你好'}]}], max_tokens: 64};
   const anthHeaders = {'x-api-key': key, 'anthropic-version': '2023-06-01'};
-  const answer = await (await request('/v1/messages', anth, anthHeaders)).json();
+  const answer = await (await request('/v1/messages', {...anth, stream: false}, anthHeaders)).json();
   assert.equal(answer.content[0].text, '你好！再见');
-  const anthStream = await request('/v1/messages', {...anth, stream: true}, anthHeaders);
+  const anthStream = await request('/v1/messages', anth, anthHeaders);
+  assert.match(anthStream.headers.get('content-type'), /^text\/event-stream/);
   const anthFrames = await anthStream.text();
   assert.match(anthFrames, /event: message_start/);
   assert.match(anthFrames, /event: content_block_delta/);

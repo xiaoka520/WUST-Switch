@@ -320,27 +320,65 @@ get('show-key').addEventListener('click', () => {
 });
 get('copy-key').addEventListener('click', () => copy(key, get('copy-key'), '复制密钥'));
 
+async function streamTrial(path, body, format, output) {
+  const response = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  if (!response.ok) throw new Error((await response.json()).error?.message ?? '模型请求失败');
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = '';
+  let text = '';
+  let finished = false;
+  try {
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+      pending += chunk.value;
+      for (let end; (end = pending.indexOf('\n\n')) >= 0;) {
+        const frame = pending.slice(0, end);
+        pending = pending.slice(end + 2);
+        const data = frame.split('\n').find(line => line.startsWith('data: '))?.slice(6);
+        if (data === undefined) continue;
+        if (data === '[DONE]') { finished = true; continue; }
+        const event = JSON.parse(data);
+        if (event.error) throw new Error(event.error.message);
+        let delta;
+        if (format === 'anthropic') {
+          if (event.type === 'content_block_delta') delta = event.delta.text;
+          if (event.type === 'message_stop') finished = true;
+        } else if (format === 'gemini') {
+          const candidate = event.candidates?.[0];
+          delta = candidate?.content?.parts?.map(part => part.text ?? '').join('');
+          if (candidate?.finishReason) finished = true;
+        } else delta = event.choices?.[0]?.delta?.content;
+        if (delta) {
+          text += delta;
+          output.textContent = text;
+        }
+      }
+    }
+    if (!finished) throw new Error('流式响应未完整结束');
+    if (!text) output.textContent = '';
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 get('test').addEventListener('submit', event => {
   event.preventDefault();
   void run(async () => {
     const model = get('test-model').value;
     const text = get('prompt').value;
+    const format = active;
     const output = get('output');
     output.hidden = false;
     output.textContent = '等待模型回复…';
     try {
       const messages = [{role: 'user', content: text}];
-      if (active === 'anthropic') {
-        const data = await call('/admin/test/v1/messages', {model, messages, max_tokens: 512});
-        output.textContent = data.content.map(item => item.text ?? '').join('');
-      } else if (active === 'gemini') {
-        const data = await call('/admin/test/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
+      if (format === 'anthropic') {
+        await streamTrial('/admin/test/v1/messages', {model, messages, max_tokens: 512}, format, output);
+      } else if (format === 'gemini') {
+        await streamTrial('/admin/test/v1beta/models/' + encodeURIComponent(model) + ':streamGenerateContent?alt=sse', {
           contents: [{role: 'user', parts: [{text}]}], generationConfig: {maxOutputTokens: 512}
-        });
-        output.textContent = data.candidates[0].content.parts.map(part => part.text).join('');
+        }, format, output);
       } else {
-        const data = await call('/admin/test/v1/chat/completions', {model, messages, max_completion_tokens: 512});
-        output.textContent = data.choices[0].message.content;
+        await streamTrial('/admin/test/v1/chat/completions', {model, messages, max_completion_tokens: 512}, format, output);
       }
     } catch (error) { output.textContent = error.message; }
   });

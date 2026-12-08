@@ -19,7 +19,7 @@ const help = `WUSTSwitch
   passkey                       登录后登记学校通行密钥
   refresh                       向 HiAgent 刷新模型列表
   models                        列出模型及登记 token 限制
-  chat --model ID [--stream] 文本   通过 OpenAI 格式试用网关
+  chat --model ID [--no-stream] 文本   通过 OpenAI 格式试用网关，默认流式输出
 
   API 默认监听 127.0.0.1:8765，Web UI 默认监听 0.0.0.0:8766。
 `;
@@ -122,7 +122,7 @@ function portNumber(value, name) {
 
 async function main() {
   const {values, positionals} = parseArgs({allowPositionals: true, options: {
-    port: {type: 'string'}, 'web-port': {type: 'string'}, demo: {type: 'boolean'}, stream: {type: 'boolean'},
+    port: {type: 'string'}, 'web-port': {type: 'string'}, demo: {type: 'boolean'}, stream: {type: 'boolean'}, 'no-stream': {type: 'boolean'},
     model: {type: 'string'}, passkey: {type: 'boolean'}, password: {type: 'boolean'}, help: {type: 'boolean', short: 'h'}
   }});
   const [command, ...rest] = positionals;
@@ -232,10 +232,12 @@ async function main() {
     const {models} = await response.json();
     console.table(models.map(({id, name, context, output}) => ({id, name, context, output})));
   } else if (command === 'chat') {
-    if (!values.model || !rest.length) throw new Error('用法：chat --model ID [--stream] 文本');
-    const response = await request('/v1/chat/completions', {model: values.model, stream: values.stream ?? false,
+    if (!values.model || !rest.length) throw new Error('用法：chat --model ID [--no-stream] 文本');
+    if (values.stream && values['no-stream']) throw new Error('请选择一种输出方式');
+    const stream = !values['no-stream'];
+    const response = await request('/v1/chat/completions', {model: values.model, stream,
       messages: [{role: 'user', content: rest.join(' ')}]});
-    if (!values.stream) return console.log((await response.json()).choices[0].message.content);
+    if (!stream) return console.log((await response.json()).choices[0].message.content);
     const decoder = new TextDecoder();
     let pending = '';
     let finished = false;

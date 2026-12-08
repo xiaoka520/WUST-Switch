@@ -64,7 +64,8 @@ test('同一管理会话先登录再签发网关密钥', async t => {
   const trial = await fetch(host + '/admin/test/v1/chat/completions', {method: 'POST',
     headers: {cookie, 'Content-Type': 'application/json'},
     body: JSON.stringify({model: 'fixture', messages: [{role: 'user', content: '试用'}]})});
-  assert.equal((await trial.json()).choices[0].message.content, '试用结果');
+  assert.match(trial.headers.get('content-type'), /^text\/event-stream/);
+  assert.match(await trial.text(), /试用结果[\s\S]*data: \[DONE\]/);
   assert.equal((await fetch(host + '/admin/status', {headers: {Authorization: 'Bearer ws_fixture'}})).status, 401);
 });
 

@@ -23,7 +23,7 @@ node src/cli.js login
 node src/cli.js status
 node src/cli.js key
 node src/cli.js models
-node src/cli.js chat --model DeepSeek-V4.1-Flash --stream '请只回复 OK'
+node src/cli.js chat --model DeepSeek-V4.1-Flash '请只回复 OK'
 ```
 
 在交互终端运行 `login` 可直接输入学校账号、密码和二次验证码。`passkey` 引导完成学校通行密钥登记，登记后网关会尝试用它自动续期。`login --passkey` 可直接登录，无需设置或输入网关口令。学校要求额外身份验证时，在交互终端或面板按提示完成。旧版受口令加密的密钥需要在学校登录后重新登记。网关将新密钥保存到状态目录内的 `school-passkey.json`，文件权限为 `0600`。只有学校会话通过校验后，`key` 才生成或显示网关 API 密钥。CLI 与面板共用同一个会话和 API 密钥。
@@ -66,7 +66,7 @@ Web UI 经过公网访问时，请通过保留原始 Host 的 HTTPS 反向代理
 | Anthropic | `POST /v1/messages` | `GET /v1/models`，附 `anthropic-version` | `x-api-key` |
 | Gemini | `POST /v1beta/models/{model}:generateContent` 或 `streamGenerateContent?alt=sse` | `GET /v1beta/models` | `x-goog-api-key` |
 
-OpenAI 和 Anthropic 设定 `"stream": true` 可使用 SSE。OpenAI 可在 `stream_options` 请求流结束用量。Anthropic 流开始时上游尚未提供输入用量，最终的 `message_delta` 会补上上游返回的 token 统计。Anthropic 还可用明确区分协议的 `/anthropic/v1/models` 和 `/anthropic/v1/messages`。
+OpenAI 和 Anthropic 默认返回 SSE，显式传 `"stream": false` 时返回完整 JSON。Gemini 由 `generateContent` 和 `streamGenerateContent` 路径选择响应方式。Web UI 快速试用和 CLI `chat` 默认流式输出，CLI 可用 `--no-stream` 一次性输出。OpenAI 可在 `stream_options` 请求流结束用量。Anthropic 流开始时上游尚未提供输入用量，最终的 `message_delta` 会补上上游返回的 token 统计。Anthropic 还可用明确区分协议的 `/anthropic/v1/models` 和 `/anthropic/v1/messages`。
 
 当前兼容范围为文本、系统提示、常规采样参数、输出长度与停止序列。停止序列由网关在输出端截断，上游用量仍按真实推理统计。工具调用、多模态与 OpenAI Responses 不在当前实现中。HiAgent 模型体验的单次调用以一条用户消息启动。网关创建独立会话，并在有历史消息时将先前用户和助手消息按顺序编码为文本。由代理创建的会话会显示在 HiAgent 的体验记录中。
 
@@ -89,7 +89,7 @@ OpenAI 和 Anthropic 设定 `"stream": true` 可使用 SSE。OpenAI 可在 `stre
 node src/cli.js serve --demo
 # 在另一个终端运行下列命令
 node src/cli.js key
-node src/cli.js chat --model demo-chat --stream '你好'
+node src/cli.js chat --model demo-chat '你好'
 npm test
 ```
 

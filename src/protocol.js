@@ -62,7 +62,7 @@ export function normalize(format, body, routeModel, routeStream) {
     const extras = format === 'openai' ? ['max_completion_tokens', 'stop', 'stream_options', 'n', 'store', 'tools',
       'tool_choice', 'reasoning_effort'] : ['system', 'stop_sequences'];
     fields(body, [...common, ...extras], '请求');
-    ({model, stream = false, temperature, top_p: topP} = body);
+    ({model, stream = true, temperature, top_p: topP} = body);
     history = messages(body.messages, format);
     maxTokens = body.max_completion_tokens ?? body.max_tokens;
     stop = body.stop ?? body.stop_sequences;
