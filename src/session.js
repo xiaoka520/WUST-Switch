@@ -103,7 +103,7 @@ export class SchoolSession {
     const continuation = trustContinuation(url);
     if (url.origin === trust) {
       await landing.body?.cancel();
-      const config = await fetchSchool(jar, trust + '/passport/v1/public/authConfig?clientType=SDPBrowserClient&platform=Mac&lang=zh-CN&mod=1',
+      const config = await fetchSchool(jar, trust + '/passport/v1/public/authConfig?clientType=SDPBrowserClient&platform=Mac&lang=zh-CN&mod=1&needTicket=1',
         {headers: ajax(url)});
       const data = (await readJSON(config)).data;
       if (continuation && Number(data?.isLogin) === 1) {
@@ -121,8 +121,6 @@ export class SchoolSession {
         if (candidate.origin === trust && candidate.pathname === '/passport/v1/public/casLogin') { cas = candidate; break; }
       }
       if (!cas) throw new HttpError(502, '学校 aTrust 未提供 CAS 登录入口');
-      await fetchSchool(jar, trust + '/passport/v1/public/authConfig?clientType=SDPBrowserClient&platform=Mac&lang=zh-CN&needTicket=1',
-        {headers: ajax(url)}).then(result => result.body?.cancel());
       landing = await fetchSchool(jar, cas, {follow: true, headers: {Referer: url.href}});
       url = new URL(landing.url);
     }
@@ -195,7 +193,8 @@ export class SchoolSession {
 
   async #activate(pending) {
     if (!pending.verifiedLanding) {
-      const landing = await openHiAgent(pending.jar, {continuation: pending.continuation, referer: pending.handoff?.referer});
+      const landing = await openHiAgent(pending.jar, {continuation: pending.continuation,
+        referer: pending.handoff?.referer, handoff: pending.handoff});
       pending.verifiedLanding = new URL(landing.url);
       await landing.body?.cancel();
     }

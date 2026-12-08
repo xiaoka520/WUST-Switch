@@ -23,9 +23,9 @@ export function trustedURL(value, base) {
 const tracePaths = new Set(['/authserver/login', '/authserver/reAuthCheck/reAuthLoginView.do',
   '/authserver/checkNeedCaptcha.htl', '/authserver/common/openSliderCaptcha.htl', '/authserver/common/verifySliderCaptcha.htl',
   '/passport/v1/auth/cas', '/passport/v1/auth/authCheck', '/passport/v1/auth/accessCheck', '/passport/v1/public/casLogin',
-  '/passport/v1/public/authConfig', '/controller/v1/public/verify', '/portal/shortcut.html',
+  '/passport/v1/public/authConfig', '/controller/v1/public/verify', '/controller/v1/public/reportEnv', '/portal/shortcut.html',
   '/product/maas/model-market', '/api/aigw']);
-const traceParameters = ['service', 'ticket', 't', 'appUrl', 'source', 'dest', 'nextService', 'type', 'err_info'];
+const traceParameters = ['service', 'ticket', 't', 'appUrl', 'source', 'dest', 'nextService', 'type', 'err_info', 'data'];
 function traceAddress(url) {
   const fields = traceParameters.filter(key => url.searchParams.has(key));
   const directive = url.searchParams.get('nextService');
@@ -186,6 +186,7 @@ export function encryptCAS(value, salt) {
 const trustVerifyPath = '/controller/v1/public/verify';
 const shortcutPath = '/portal/shortcut.html';
 const trustBrowserQuery = '?clientType=SDPBrowserClient&platform=Mac&lang=zh-CN';
+const browserDeviceId = randomBytes(32).toString('hex');
 
 /** Recover the aTrust resource URL the portal remembers while CAS is in progress. */
 export function trustContinuation(page) {
@@ -205,7 +206,7 @@ export function trustContinuation(page) {
 
 async function trustPortalConfig(jar, page, signal) {
   const response = await fetchSchool(jar,
-    trust + '/passport/v1/public/authConfig' + trustBrowserQuery + '&needTicket=1',
+    trust + '/passport/v1/public/authConfig' + trustBrowserQuery + '&mod=1&needTicket=1',
     {headers: ajax(page), signal});
   if (!response.ok) {
     await response.body?.cancel();
@@ -215,11 +216,8 @@ async function trustPortalConfig(jar, page, signal) {
   return String(result?.code) === '0' ? result.data : null;
 }
 
-async function completeTrustAccessCheck(jar, page, signal) {
-  const config = await trustPortalConfig(jar, page, signal);
-  const csrf = config?.security?.csrfToken;
-  if (typeof csrf !== 'string' || !csrf) throw new HttpError(503, 'aTrust 要求访问校验，但未发放校验令牌');
-  const request = token => fetchSchool(jar, trust + '/passport/v1/auth/accessCheck', {method: 'POST', signal,
+async function completeTrustAccessCheck(jar, page, csrf, signal) {
+  const request = token => fetchSchool(jar, trust + '/passport/v1/auth/accessCheck' + trustBrowserQuery, {method: 'POST', signal,
     headers: {...ajax(page), Origin: trust, 'Content-Type': 'application/x-www-form-urlencoded',
       'x-csrf-token': token, 'x-sdp-traceid': randomBytes(8).toString('hex')}, body: ''});
   let response = await request(csrf);
@@ -235,40 +233,65 @@ async function completeTrustAccessCheck(jar, page, signal) {
   }
 }
 
-async function completeTrustChecks(jar, page, signal) {
-  let nextService = page.searchParams.get('nextService');
+async function completeTrustChecks(jar, page, signal, handoff) {
+  let callback;
+  try { callback = JSON.parse(page.searchParams.get('data')); }
+  catch { throw new HttpError(502, 'aTrust 回调数据格式异常'); }
+  let nextService = page.searchParams.get('nextService') || callback?.nextService;
+  if (!nextService && callback?.env?.need !== true) return;
+  if (nextService && !['auth/authCheck', 'auth/accessCheck'].includes(nextService)) {
+    throw new HttpError(503, '学校登录已通过，aTrust 仍要求额外验证');
+  }
+  const config = await trustPortalConfig(jar, page, signal);
+  const csrf = config?.security?.csrfToken;
+  if (typeof csrf !== 'string' || !csrf) throw new HttpError(503, 'aTrust 未向当前会话发放校验令牌');
+  const headers = {...ajax(page), 'x-csrf-token': csrf, 'x-sdp-traceid': randomBytes(8).toString('hex')};
+  if (callback?.env?.need === true && handoff?.reportedPage !== page.href) {
+    if (typeof callback.ticket !== 'string' || !callback.ticket) {
+      throw new HttpError(502, 'aTrust 要求环境上报，但回调缺少上报票据');
+    }
+    const response = await fetchSchool(jar, trust + '/controller/v1/public/reportEnv' + trustBrowserQuery,
+      {method: 'POST', signal, headers: {...headers, 'x-sdp-traceid': randomBytes(8).toString('hex'),
+        Origin: trust, 'Content-Type': 'application/json'}, body: JSON.stringify({ticket: callback.ticket,
+        deviceId: browserDeviceId, env: {endpoint: {device_id: browserDeviceId, device: {type: 'browser'}}}})});
+    await checkTrustResult(response, 'reportEnv', 'aTrust 浏览器环境上报未通过');
+    if (handoff) handoff.reportedPage = page.href;
+  }
   if (nextService === 'auth/authCheck') {
     const response = await fetchSchool(jar, trust + '/passport/v1/auth/authCheck' + trustBrowserQuery,
-      {headers: ajax(page), signal});
-    const result = await readJSON(response).catch(() => null);
-    if (process.env.WS_AUTH_TRACE === '1') {
-      const code = String(result?.code);
-      console.info('[school-auth] ' + JSON.stringify({event: 'atrust-auth-check',
-        code: /^\d{1,8}$/.test(code) ? code : undefined}));
-    }
-    if (!response.ok || String(result?.code) !== '0') {
-      throw new HttpError(503, '学校登录已通过，但 aTrust 会话校验未通过');
-    }
+      {headers, signal});
+    const result = await checkTrustResult(response, 'authCheck', '学校登录已通过，但 aTrust 会话校验未通过');
     nextService = result.data?.nextService ?? result.nextService;
   }
   if (nextService === 'auth/accessCheck') {
-    await completeTrustAccessCheck(jar, page, signal);
+    await completeTrustAccessCheck(jar, page, csrf, signal);
   } else if (nextService) {
     throw new HttpError(503, '学校登录已通过，aTrust 仍要求额外验证');
   }
 }
 
-export async function openHiAgent(jar, {continuation, referer, signal} = {}) {
+async function checkTrustResult(response, step, message) {
+  const result = await readJSON(response).catch(() => null);
+  const rawCode = String(result?.code);
+  const code = /^\d{1,8}$/.test(rawCode) ? rawCode : undefined;
+  if (process.env.WS_AUTH_TRACE === '1') {
+    console.info('[school-auth] ' + JSON.stringify({event: step, code}));
+  }
+  if (!response.ok || code !== '0') throw new HttpError(503, code ? `${message}（${code}）` : message);
+  return result;
+}
+
+export async function openHiAgent(jar, {continuation, referer, signal, handoff} = {}) {
   let pageChecked = false;
   if (referer) {
     const callback = trustedURL(referer);
     if (callback.origin === trust && callback.pathname === shortcutPath) {
       const nextService = callback.searchParams.get('nextService');
-      if (nextService) {
-        await completeTrustChecks(jar, callback, signal);
-        pageChecked = true;
-      } else if (callback.searchParams.has('err_info')) {
+      if (callback.searchParams.has('err_info')) {
         throw new HttpError(503, 'aTrust 拒绝了学校 CAS 回调，请检查学校门户认证');
+      } else if (nextService || callback.searchParams.has('data')) {
+        await completeTrustChecks(jar, callback, signal, handoff);
+        pageChecked = true;
       }
     }
   }
@@ -277,7 +300,7 @@ export async function openHiAgent(jar, {continuation, referer, signal} = {}) {
   });
   if (response.ok && new URL(response.url).origin === hiagent) return response;
   let page = new URL(response.url);
-  if (continuation && !(page.origin === trust && page.searchParams.get('nextService'))) {
+  if (continuation && !(page.origin === trust && (page.searchParams.get('nextService') || page.searchParams.has('data')))) {
     // The portal ticket can expire while the user enters an OTP. Ask HiAgent for a fresh one.
     await response.body?.cancel();
     response = await fetchSchool(jar, market, {follow: true, signal});
@@ -285,11 +308,11 @@ export async function openHiAgent(jar, {continuation, referer, signal} = {}) {
     if (response.ok && page.origin === hiagent) return response;
   }
   if (page.origin === trust && page.pathname === shortcutPath) {
-    const nextService = page.searchParams.get('nextService');
+    const needsCheck = page.searchParams.get('nextService') || page.searchParams.has('data');
     await response.body?.cancel();
-    if (!pageChecked && nextService) {
-      await completeTrustChecks(jar, page, signal);
-    } else if (nextService) {
+    if (!pageChecked && needsCheck) {
+      await completeTrustChecks(jar, page, signal, handoff);
+    } else if (needsCheck) {
       throw new HttpError(503, 'aTrust 要求继续验证，当前尚未授权访问 HiAgent');
     } else {
       const config = await trustPortalConfig(jar, page, signal);
