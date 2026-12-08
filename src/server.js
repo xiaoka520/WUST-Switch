@@ -10,6 +10,10 @@ const pages = new Map([
   ['/style.css', ['style.css', 'text/css']],
   ['/panel.js', ['panel.js', 'text/javascript']]
 ]);
+const openAIModels = new Set(['/v1/models', '/openai/v1/models']);
+const openAIChat = new Set(['/v1/chat/completions', '/openai/v1/chat/completions']);
+const loopbackHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
+const loopbackAddresses = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
 function json(response, status, body) {
   response.writeHead(status, {'Content-Type': 'application/json; charset=utf-8'});
@@ -80,21 +84,27 @@ async function* withStops(events, stops) {
 function safeURL(request) {
   const host = request.headers.host ?? '';
   if (!/^(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::[0-9]+)?$/i.test(host)) throw new HttpError(400, '无效的服务器地址');
-  let base, origin;
-  try {
-    base = new URL('http://' + host);
-    if (request.headers.origin) origin = new URL(request.headers.origin);
-  } catch { throw new HttpError(403, '请求来源无效'); }
-  if (request.headers['sec-fetch-site'] === 'cross-site' ||
-      (origin && (!['http:', 'https:'].includes(origin.protocol) ||
-        origin.origin !== request.headers.origin ||
-        new URL(origin.protocol + '//' + host).host !== origin.host))) {
-    throw new HttpError(403, '跨站请求已拒绝');
-  }
+  let base;
+  try { base = new URL('http://' + host); }
+  catch { throw new HttpError(400, '无效的服务器地址'); }
   if (!request.url?.startsWith('/') || request.url.startsWith('//')) throw new HttpError(400, '无效请求地址');
   const url = new URL(request.url, base);
   if (url.origin !== base.origin) throw new HttpError(400, '无效请求地址');
   return url;
+}
+
+function checkOrigin(request, desktopAPI) {
+  const raw = request.headers.origin;
+  if (desktopAPI && ['null', 'file://', 'app://', 'app://chatbox'].includes(raw)) return;
+  let origin;
+  try { if (raw) origin = new URL(raw); }
+  catch { throw new HttpError(403, '请求来源无效'); }
+  const webOrigin = origin && ['http:', 'https:'].includes(origin.protocol) && origin.origin === raw;
+  if (desktopAPI && webOrigin && loopbackHosts.has(origin.hostname)) return;
+  if (request.headers['sec-fetch-site'] === 'cross-site' ||
+      (origin && (!webOrigin || new URL(origin.protocol + '//' + request.headers.host).host !== origin.host))) {
+    throw new HttpError(403, '跨站请求已拒绝');
+  }
 }
 
 async function writeFrame(response, frame, signal) {
@@ -110,7 +120,8 @@ function formatError(response, format, status, message) {
   response.end(event + 'data: ' + JSON.stringify(errorBody(format, status, message)) + '\n\n');
 }
 
-export function gateway({agent, schoolSession, key, keys, adminToken, label, listener = 'api', apiOrigin, apiPublicPort}) {
+export function gateway({agent, schoolSession, key, keys, adminToken, label, listener = 'api', apiOrigin, apiPublicPort,
+  webAccess, setWebAccess}) {
   const upstream = schoolSession;
   const adminHash = adminToken && hash(adminToken);
   const webSession = adminToken && createHmac('sha256', adminToken).update('wustswitch-web-session').digest('base64url');
@@ -130,6 +141,13 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
       const path = url.pathname;
       const isAdmin = path.startsWith('/admin/');
       const method = request.method;
+      const bearer = request.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+      const desktopAPI = listener === 'api' && Boolean(bearer) &&
+        loopbackAddresses.has(request.socket.localAddress) && loopbackAddresses.has(request.socket.remoteAddress) &&
+        loopbackHosts.has(url.hostname) &&
+        ((method === 'GET' && openAIModels.has(path)) || (method === 'POST' && openAIChat.has(path)));
+      // Desktop origin handling is scoped to OpenAI endpoints with explicit bearer authentication.
+      checkOrigin(request, desktopAPI);
       format = formatFor(path, request.headers);
       const isPage = pages.has(path);
       if ((listener === 'api' && (isAdmin || isPage)) ||
@@ -152,7 +170,7 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
         response.setHeader('Set-Cookie', 'ws_admin=' + webSession + '; HttpOnly; SameSite=Strict; Path=/admin' + (secure ? '; Secure' : ''));
         return json(response, 200, {});
       }
-      const supplied = request.headers.authorization?.match(/^Bearer (.+)$/i)?.[1] ??
+      const supplied = bearer ??
         request.headers['x-api-key'] ?? request.headers['x-goog-api-key'] ?? (format === 'gemini' ? url.searchParams.get('key') : null);
       const expected = keys ? await keys.digest() : key && hash(key);
       if (isAdmin && adminHash) {
@@ -167,7 +185,13 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
       if (method === 'GET' && path === '/admin/status') {
         const current = await schoolSession?.publicState() ?? {state: upstream?.status ?? 'ready'};
         return json(response, 200, {mode: upstream ? 'hiagent' : 'demo', ...current,
-          passkeyLabel: upstream ? label : null, apiKeyCreated: Boolean(expected), checkedAt: agent.checkedAt ?? null});
+          passkeyLabel: upstream ? label : null, apiKeyCreated: Boolean(expected), checkedAt: agent.checkedAt ?? null,
+          webAccess: webAccess?.()});
+      }
+      if (method === 'POST' && path === '/admin/web-access' && adminHash && setWebAccess) {
+        const {lan} = await readBody(request) ?? {};
+        if (typeof lan !== 'boolean') throw new HttpError(400, '请选择面板访问范围');
+        return json(response, 200, await setWebAccess(lan));
       }
       if (method === 'POST' && path === '/admin/key' && keys) {
         await readBody(request);
@@ -196,12 +220,12 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
       if (method === 'GET' && path === '/admin/models') {
         return json(response, 200, {models: await agent.models({signal})});
       }
-      if (method === 'GET' && ['/v1/models', '/openai/v1/models', '/anthropic/v1/models', '/v1beta/models'].includes(path)) {
+      if (method === 'GET' && (openAIModels.has(path) || path === '/anthropic/v1/models' || path === '/v1beta/models')) {
         return json(response, 200, modelList(format, await agent.models({signal})));
       }
 
       let match;
-      const chat = ['/v1/chat/completions', '/openai/v1/chat/completions', '/v1/messages', '/anthropic/v1/messages'].includes(path);
+      const chat = openAIChat.has(path) || path === '/v1/messages' || path === '/anthropic/v1/messages';
       if (method === 'POST' && (chat || (match = /^\/v1beta\/models\/([^/:]+):(generateContent|streamGenerateContent)$/.exec(path)))) {
         let routeModel;
         try { routeModel = match ? decodeURIComponent(match[1]) : undefined; }

@@ -11,7 +11,9 @@ npm ci
 npm start
 ```
 
-打开 [Web 面板](http://127.0.0.1:8766/)，用 `node src/cli.js admin-token` 获取管理令牌并解锁。其他设备可使用 `http://<宿主机地址>:8766/`。点「学校登录」，输入学校账号、密码，网关会尝试自动完成滑块校验。如果校验失败，按面板提示手动拖动滑块继续当前登录。若学校要求二次验证，请继续输入验证码。登录成功后，可以在面板查看模型，并点击「生成网关 API 密钥」。三个模型接口均使用这个密钥。
+打开 [Web 面板](http://127.0.0.1:8766/)，用 `node src/cli.js admin-token` 获取管理令牌并解锁。点「学校登录」，输入学校账号、密码，网关会尝试自动完成滑块校验。如果校验失败，按面板提示手动拖动滑块继续当前登录。若学校要求二次验证，请继续输入验证码。登录成功后，可以在面板查看模型，并点击「生成网关 API 密钥」。三个模型接口均使用这个密钥。
+
+面板默认仅本机可访问。直接运行时，解锁面板后可在「连接管理」切换「允许局域网访问面板」。设置立即生效并在重启后保留。开启后，其他设备可打开 `http://<宿主机地址>:8766/`。也可用 `WS_WEB_BIND_HOST` 在启动时指定监听地址。显式设置该变量时，以启动配置为准。
 
 如需登记学校通行密钥，请登录后点「登记通行密钥」，完成学校要求的验证码。名称为 `WS` 加六位编码。网关先复用现有学校会话；需要重新认证时，优先使用与当前账号绑定的通行密钥静默登录。学校要求操作者核验或额外验证时，面板显示具体状态并允许人工继续。
 
@@ -40,7 +42,7 @@ node src/cli.js chat --model DeepSeek-V4.1-Flash '请只回复 OK'
 | 环境变量 | 用途 |
 | --- | --- |
 | `WS_API_PORT` / `WS_API_BIND_HOST` | 模型 API 端口和监听地址，默认 `127.0.0.1:8765` |
-| `WS_WEB_PORT` / `WS_WEB_BIND_HOST` | Web UI 端口和监听地址，默认 `0.0.0.0:8766` |
+| `WS_WEB_PORT` / `WS_WEB_BIND_HOST` | 直接运行时的 Web UI 端口和监听地址，默认 `127.0.0.1:8766` |
 | `WS_API_ORIGIN` | 面板展示的 API 地址，可填 API 的 HTTPS 反代地址，例如 `https://api.example.com` |
 | `WS_AUTH_TRACE=1` | 记录脱敏的学校认证跳转，仅含站点、路径、状态码、固定指令和 Cookie 数量 |
 | `WS_API_TRACE=1` | 记录工具解析失败类别、已声明的工具名和网关异常类型，便于排查调用失败 |
@@ -56,14 +58,14 @@ docker compose exec -T wustswitch node src/cli.js admin-token
 docker compose exec wustswitch node src/cli.js login
 ```
 
-打开 [Web 面板](http://127.0.0.1:8766/) 或 `http://<Docker 宿主机地址>:8766/`，输入上面查到的管理令牌并完成学校登录。之后在面板生成 API 密钥，也可运行 CLI。
+在 Docker 宿主机打开 [Web 面板](http://127.0.0.1:8766/)，输入上面查到的管理令牌并完成学校登录。之后在面板生成 API 密钥，也可运行 CLI。
 
 ```sh
 docker compose exec -T wustswitch node src/cli.js key
 docker compose exec -T wustswitch node src/cli.js models
 ```
 
-Compose 默认将 Web UI 发布到 `0.0.0.0:8766`，模型 API 发布到 `127.0.0.1:8765`。可用 `WS_WEB_HOST_PORT` 和 `WS_API_HOST_PORT` 分别覆盖宿主端口。若需要远程客户端直连 API，在 `.env` 设置 `WS_API_PUBLISH_HOST=0.0.0.0`，或为 API 配置 HTTPS 反向代理并设置 `WS_API_ORIGIN`。
+Compose 默认将 Web UI 发布到宿主机的 `127.0.0.1:8766`，模型 API 发布到 `127.0.0.1:8765`。如需从局域网访问面板，在 `.env` 设置 `WS_WEB_PUBLISH_HOST=0.0.0.0` 或指定局域网 IP，再运行 `docker compose up -d` 并打开 `http://<Docker 宿主机地址>:8766/`。从旧版本升级时，如果此前依赖默认的局域网访问，也需要显式设置该变量。可用 `WS_WEB_HOST_PORT` 和 `WS_API_HOST_PORT` 分别覆盖宿主端口。若需要远程客户端直连 API，在 `.env` 设置 `WS_API_PUBLISH_HOST=0.0.0.0`，或为 API 配置 HTTPS 反向代理并设置 `WS_API_ORIGIN`。
 
 Web UI 经过公网访问时，请通过保留原始 Host 的 HTTPS 反向代理打开，学校账密与管理令牌均经该面板提交。命名卷 `wustswitch-data` 保存加密的学校会话、通行密钥和 OTP，以及面板管理令牌和模型 API 密钥。独立命名卷 `wustswitch-credentials` 保存凭据主密钥。备份和恢复时需要同时保留这两个卷，并分别管理。也可将独立管理的主密钥挂载到 `/credentials/master-key`。已有明文学校凭据会自动迁移加密。
 
@@ -82,6 +84,8 @@ OpenAI 和 Anthropic 默认返回 SSE，显式传 `"stream": false` 时返回完
 当前兼容范围为文本、系统提示、常规采样参数、输出长度与停止序列。停止序列由网关在输出端截断，上游用量仍按真实推理统计。多模态与 OpenAI Responses 不在当前实现中。HiAgent 模型体验的单次调用以一条用户消息启动。网关创建独立会话，并将历史消息和工具结果按顺序编码为文本。由代理创建的会话会显示在 HiAgent 的体验记录中。
 
 在 DeepSeek Harness 中用 `openai-completions` 导入，Base URL 填 API 地址加 `/v1`。OpenAI 接口支持已声明的函数工具、`tool_choice` 和 `role: tool` 回传，流式和非流式响应都可返回 `tool_calls`。网关转接模型的调用，终端命令由 DSH 按其权限和审批规则执行。`reasoning_effort` 会映射到模型列出的同名等级，其余情况使用模型默认值。
+
+OpenAI 格式的模型列表提供 `supported_reasoning_efforts`、`default_reasoning_effort` 和 `reasoning_enabled_by_default` 扩展字段。客户端可以用 `supported_reasoning_efforts` 生成等级选项，再通过聊天请求里的 `reasoning_effort` 提交选择。字段缺失表示 HiAgent 目录未提供该项。支持等级的模型也会通过 `supported_parameters` 声明 `reasoning_effort`，供 Chatbox 等客户端识别推理能力。
 
 ### 上下文实测
 

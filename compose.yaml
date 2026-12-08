@@ -8,9 +8,10 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      - "${WS_WEB_PUBLISH_HOST:-0.0.0.0}:${WS_WEB_HOST_PORT:-${WS_HOST_PORT:-8766}}:8766"
+      - "${WS_WEB_PUBLISH_HOST:-127.0.0.1}:${WS_WEB_HOST_PORT:-${WS_HOST_PORT:-8766}}:8766"
       - "${WS_API_PUBLISH_HOST:-127.0.0.1}:${WS_API_HOST_PORT:-8765}:8765"
     environment:
+      WS_WEB_PUBLISH_HOST: "${WS_WEB_PUBLISH_HOST:-127.0.0.1}"
       WS_AUTH_TRACE: "${WS_AUTH_TRACE:-0}"
       WS_WORKSPACE_ID: "${WS_WORKSPACE_ID:-}"
       WS_API_ORIGIN: "${WS_API_ORIGIN:-}"

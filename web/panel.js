@@ -9,6 +9,7 @@ let sliderDrag;
 let active = 'openai';
 let authPending = false;
 let authenticating = 0;
+let webAccess;
 
 const formats = {
   openai: {base: '/v1', method: 'POST /chat/completions', header: 'Authorization: Bearer'},
@@ -45,6 +46,21 @@ function toggle() {
   get('forget-passkey').disabled = loading;
   get('submit-password').disabled = loading;
   get('slider-submit').disabled = loading || !sliderDrag;
+  get('web-access-switch').disabled = loading || webAccess?.source !== 'panel';
+}
+
+function showWebAccess(access) {
+  webAccess = access;
+  get('web-access').hidden = !access;
+  if (!access) return;
+  const local = ['127.0.0.1', 'localhost', '::1'].includes(access.host);
+  const button = get('web-access-switch');
+  button.setAttribute('aria-checked', String(!local));
+  button.textContent = local ? '关闭' : '开启';
+  const detail = access.source === 'compose' ? '。在 Compose 的 .env 中修改 WS_WEB_PUBLISH_HOST'
+    : access.source === 'environment' ? '。由 WS_WEB_BIND_HOST 配置'
+    : local ? '。仅此设备可访问' : '。同一局域网内可通过此设备的 IP 地址访问';
+  get('web-access-detail').textContent = access.host + detail + '。';
 }
 
 function setStatus(result) {
@@ -76,6 +92,7 @@ function setStatus(result) {
   if (result.state === 'password') showForm('school-password');
   else if (result.slider && sliderChallenge?.id !== result.slider.id) showSlider(result.slider);
   else if (result.verification && !ready) showMFA(result.verification);
+  showWebAccess(result.webAccess);
   toggle();
 }
 
@@ -96,13 +113,18 @@ async function call(path, body) {
 }
 
 const number = new Intl.NumberFormat('zh-CN');
+const modalityNames = {image: '图片', video: '视频', audio: '音频'};
 function renderModels(list) {
-  get('catalog-info').textContent = list.length ? list.length + ' 个文本模型 · 单位为 token' : '未找到可用文本模型';
+  get('catalog-info').textContent = list.length ? list.length + ' 个模型 · 上下文和最大输出单位为 token' : '未找到可用模型';
+  get('catalog-note').hidden = !list.some(model => model.multimodalInputs?.length);
   const rows = get('models');
   rows.replaceChildren();
   for (const model of list) {
     const row = rows.insertRow();
-    for (const value of [model.name, model.context, model.output]) {
+    const efforts = model.reasoningEfforts?.join(' / ') ||
+      (typeof model.reasoningEnabledByDefault === 'boolean' ? '仅开关' : '—');
+    const modalities = model.multimodalInputs?.map(input => modalityNames[input]).filter(Boolean).join('、');
+    for (const value of [model.name, efforts, modalities === '' ? '纯文本' : modalities, model.context, model.output]) {
       row.insertCell().textContent = value == null ? '—' : typeof value === 'number' ? number.format(value) : value;
     }
   }
@@ -219,6 +241,7 @@ get('school-slider').addEventListener('submit', event => {
 });
 
 async function loggedIn(result) {
+  if (result.state === 'password') { showForm('school-password'); return; }
   if (result.slider) { showSlider(result.slider, result.retry); return; }
   if (result.verification) { showMFA(result.verification); return; }
   showForm();
@@ -366,6 +389,12 @@ get('show-key').addEventListener('click', () => {
   get('show-key').textContent = field.type === 'text' ? '隐藏' : '显示';
 });
 get('copy-key').addEventListener('click', () => copy(get('key').value, get('copy-key'), '复制密钥'));
+
+get('web-access-switch').addEventListener('click', () => run(async () => {
+  const lan = webAccess.host === '127.0.0.1';
+  showWebAccess(await call('/admin/web-access', {lan}));
+  feedback(lan ? '已允许局域网访问。' : '已切回仅本机访问。请在运行网关的设备上打开面板。');
+}));
 
 async function loadPanel() {
   const status = await call('/admin/status');

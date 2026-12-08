@@ -75,7 +75,16 @@ export class HiAgent {
     const names = new Map();
     for (const model of models) names.set(model.Name, (names.get(model.Name) ?? 0) + 1);
     this.catalog = models.map(item => {
-      const tokens = item.Property?.LLM?.Token;
+      const llm = item.Property?.LLM;
+      const tokens = llm?.Token;
+      const effort = llm?.Reasoning?.Effort;
+      const efforts = Array.isArray(effort?.Types) ? [...new Set(effort.Types.filter(value =>
+        typeof value === 'string' && /^[a-z][a-z0-9_-]{0,23}$/.test(value)))] : [];
+      const defaultSwitch = llm?.Reasoning?.Switch?.DefaultType;
+      const features = llm?.API?.Chat?.Features;
+      const multimodalInputs = Array.isArray(features) ? [
+        ['vision', 'image'], ['vision-video', 'video'], ['audio', 'audio']
+      ].filter(([feature]) => features.includes(feature)).map(([, input]) => input) : undefined;
       return {
         id: names.get(item.Name) === 1 && /^[\w.-]+$/.test(item.Name) ? item.Name : item.ID,
         name: item.Name,
@@ -84,7 +93,11 @@ export class HiAgent {
         created: Math.max(0, Math.floor(Date.parse(item.CreateTime) / 1000) || 0),
         source: item.PublishSourceType,
         context: tokens?.ContextTokens || undefined,
-        output: tokens?.MaxTokens?.Max || undefined
+        output: tokens?.MaxTokens?.Max || undefined,
+        multimodalInputs,
+        reasoningEfforts: efforts.length ? efforts : undefined,
+        defaultReasoningEffort: efforts.includes(effort?.DefaultType) ? effort.DefaultType : undefined,
+        reasoningEnabledByDefault: ['enabled', 'disabled'].includes(defaultSwitch) ? defaultSwitch === 'enabled' : undefined
       };
     });
     this.checkedAt = Date.now();
@@ -188,7 +201,7 @@ export class DemoAgent {
   checkedAt = Date.now();
   async models() {
     return [
-      {id: 'demo-chat', name: 'WUSTSwitch 演示模型', owner: 'local-demo', context: 16_384, output: 1_024}
+      {id: 'demo-chat', name: 'WUSTSwitch 演示模型', owner: 'local-demo', context: 16_384, output: 1_024, multimodalInputs: []}
     ];
   }
 

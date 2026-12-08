@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { gateway } from '../src/server.js';
 import { assertPasskey, createPasskey } from '../src/school-passkey.js';
 import { schoolNeedsSlider } from '../src/school-slider.js';
-import { market, newJar, school, schoolLoginRejection } from '../src/school-http.js';
+import { hiagent, market, newJar, school, schoolLoginRejection } from '../src/school-http.js';
 import { SchoolSession, savePrivate } from '../src/session.js';
 
 test('同一管理会话先登录再签发网关密钥', async t => {
@@ -62,6 +62,59 @@ test('同一管理会话先登录再签发网关密钥', async t => {
   assert.equal((await (await post('/admin/key')).json()).key, 'ws_fixture');
   assert.equal((await post('/admin/test/v1/chat/completions')).status, 404);
   assert.equal((await fetch(host + '/admin/status', {headers: {Authorization: 'Bearer ws_fixture'}})).status, 401);
+});
+
+test('HiAgent 首页未登录时使用 CAS 返回的表单和地址完成账密登录', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'wust-hiagent-login-test-'));
+  t.after(async () => { await rm(directory, {recursive: true, force: true}); await rm(directory + '.credentials-key', {force: true}); });
+  const callback = hiagent + '/api/auth/callback';
+  const service = '?service=' + encodeURIComponent(callback);
+  const entry = school + '/lyuapServer/login' + service;
+  const login = school + '/authserver/login' + service;
+  const form = '<form id="pwdFromId" method="post" action="/authserver/login">' +
+    '<input type="hidden" id="pwdEncryptSalt" value="abcdefghijklmnop">' +
+    '<input type="hidden" name="execution" value="hiagent-login">' +
+    '<input type="hidden" name="_eventId" value="submit"></form>';
+  let submissions = 0;
+  let confirmed = false;
+  t.mock.method(globalThis, 'fetch', async (url, {method, headers, body}) => {
+    let response;
+    if (url.href === market && method === 'GET') response = new Response('HiAgent SPA');
+    else if (url.href === hiagent + '/api/auth/checkLogin') {
+      response = Response.json({Result: confirmed ? {ID: 'fixture-user', FakeToken: 'fixture-token'} : null});
+    } else if (url.origin === hiagent && url.pathname === '/login') response = new Response(null);
+    else if (url.pathname === '/api/platform/config') response = Response.json({Result: {Env: {DEFAULT_TENANT: 'fixture'}}});
+    else if (url.pathname === '/api/iam') response = Response.json({Result: {List: [{IDPType: 'CAS', Id: 'fixture-idp'}]}});
+    else if (url.href === hiagent + '/api/auth/login') response = Response.json({redirect_uri: entry}, {status: 201});
+    else if (url.href === entry) response = Response.redirect(login);
+    else if (url.href === login && method === 'GET') response = new Response(form);
+    else if (url.origin === school && url.pathname === '/authserver/bfp/info') response = new Response(null);
+    else if (url.origin === school && url.pathname === '/authserver/checkNeedCaptcha.htl') response = Response.json({isNeed: false});
+    else if (url.href === login && method === 'POST') {
+      assert.equal(headers.get('Referer'), login);
+      const fields = new URLSearchParams(body);
+      assert.equal(fields.get('execution'), 'hiagent-login');
+      assert.equal(fields.get('username'), 'fixture-account');
+      assert.ok(fields.get('password').length > 32);
+      submissions++;
+      response = Response.redirect(callback + '?ticket=fixture');
+    } else if (url.href === callback + '?ticket=fixture' && method === 'GET') {
+      confirmed = true;
+      response = Response.redirect(market);
+    } else if (url.pathname === '/api/aigw') response = Response.json({Result: {Items: []}});
+    else assert.fail('Unexpected school request: ' + method + ' ' + url.href);
+    Object.defineProperty(response, 'url', {value: url.href});
+    return response;
+  });
+  const session = new SchoolSession(directory, 'WS ABC234');
+  assert.deepEqual(await session.startLogin(), {state: 'password'});
+  const waiting = await session.publicState();
+  assert.equal(waiting.state, 'password');
+  assert.equal(waiting.layers.hiagent, 'required');
+  assert.equal(submissions, 0);
+  assert.deepEqual(await session.password({username: 'fixture-account', password: 'fixture-password'}), {state: 'ready'});
+  assert.equal(submissions, 1);
+  assert.equal((await session.publicState()).identity.hiagentUserID, 'fixture-user');
 });
 
 test('通行密钥无需口令即可签名，并遵守学校的身份核验要求', () => {

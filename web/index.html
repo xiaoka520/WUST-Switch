@@ -31,10 +31,11 @@
           </div>
           <div class="table-scroll">
             <table>
-              <thead><tr><th>模型</th><th>登记上下文</th><th>最大输出</th></tr></thead>
-              <tbody id="models"><tr><td colspan="3" class="placeholder">学校登录后加载模型</td></tr></tbody>
+              <thead><tr><th scope="col">模型</th><th scope="col">思考档位</th><th scope="col">多模态</th><th scope="col">上下文</th><th scope="col">最大输出</th></tr></thead>
+              <tbody id="models"><tr><td colspan="5" class="placeholder">学校登录后加载模型</td></tr></tbody>
             </table>
           </div>
+          <p id="catalog-note" hidden>多模态为 HiAgent 登记能力，网关聊天 API 当前接收文本。</p>
         </section>
 
         <section class="card API">
@@ -129,6 +130,14 @@
                 <div class="form-row"><input id="key" type="password" readonly><button id="show-key" type="button" class="secondary">显示</button><button id="copy-key" type="button" class="secondary">复制密钥</button></div>
               </div>
             </section>
+          </div>
+          <div id="web-access" class="web-access" hidden>
+            <div class="label-row">
+              <span id="web-access-label">允许局域网访问面板</span>
+              <button id="web-access-switch" class="secondary" type="button" role="switch" aria-checked="false"
+                aria-labelledby="web-access-label" aria-describedby="web-access-detail" disabled>关闭</button>
+            </div>
+            <p id="web-access-detail" aria-live="polite"></p>
           </div>
           <p id="feedback" class="feedback" aria-live="polite"></p>
         </section>

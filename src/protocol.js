@@ -202,7 +202,16 @@ export function modelList(format, models) {
     data: models.map(model => ({id: model.id, type: 'model', display_name: model.name, created_at: new Date((model.created ?? 0) * 1000).toISOString()})),
     has_more: false, first_id: models[0]?.id ?? null, last_id: models.at(-1)?.id ?? null
   };
-  return {object: 'list', data: models.map(model => ({id: model.id, object: 'model', created: model.created ?? 0, owned_by: model.owner ?? 'hiagent'}))};
+  return {object: 'list', data: models.map(model => ({
+    id: model.id, object: 'model', created: model.created ?? 0, owned_by: model.owner ?? 'hiagent',
+    supported_reasoning_efforts: model.reasoningEfforts,
+    default_reasoning_effort: model.defaultReasoningEffort,
+    reasoning_enabled_by_default: model.reasoningEnabledByDefault,
+    ...(model.reasoningEfforts?.length ? {
+      architecture: {input_modalities: ['text']},
+      supported_parameters: ['reasoning_effort']
+    } : {})
+  }))};
 }
 
 export function errorBody(format, status, message) {

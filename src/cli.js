@@ -8,6 +8,7 @@ import { Writable } from 'node:stream';
 import { SchoolSession, readPrivate, savePrivate } from './session.js';
 import { DemoAgent, HiAgent } from './hiagent.js';
 import { gateway } from './server.js';
+import { HttpError } from './protocol.js';
 
 const help = `WUSTSwitch
 
@@ -24,7 +25,8 @@ const help = `WUSTSwitch
   models                        列出模型及登记 token 限制
   chat --model ID [--no-stream] 文本   通过 OpenAI 格式试用网关，默认流式输出
 
-  API 默认监听 127.0.0.1:8765，Web UI 默认监听 0.0.0.0:8766。
+  API 默认监听 127.0.0.1:8765，Web UI 默认监听 127.0.0.1:8766。
+  可用 WS_WEB_BIND_HOST 调整 Web UI 监听地址。
 `;
 
 function persistent(name, generate, directory) {
@@ -123,6 +125,16 @@ function portNumber(value, name) {
   return port;
 }
 
+function listen(server, port, host) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+}
+
 async function main() {
   const {values, positionals} = parseArgs({allowPositionals: true, options: {
     port: {type: 'string'}, 'web-port': {type: 'string'}, demo: {type: 'boolean'}, stream: {type: 'boolean'}, 'no-stream': {type: 'boolean'},
@@ -140,7 +152,10 @@ async function main() {
   if (command === 'serve') {
     if (port === webPort) throw new Error('API 和 Web UI 需要使用不同的端口');
     const apiHost = process.env.WS_API_BIND_HOST ?? process.env.WS_BIND_HOST ?? '127.0.0.1';
-    const webHost = process.env.WS_WEB_BIND_HOST ?? '0.0.0.0';
+    const webHostOverride = process.env.WS_WEB_BIND_HOST;
+    const webPublishHost = process.env.WS_WEB_PUBLISH_HOST;
+    const webSettings = join(directory, 'web-access.json');
+    let webHost = webHostOverride ?? ((await readPrivate(webSettings))?.lan ? '0.0.0.0' : '127.0.0.1');
     const apiPublicPort = portNumber(process.env.WS_API_PUBLIC_PORT || port, 'API 对外端口');
     let apiOrigin;
     if (process.env.WS_API_ORIGIN) {
@@ -173,19 +188,58 @@ async function main() {
     };
     const options = {agent, schoolSession: session, keys, adminToken, label, apiOrigin, apiPublicPort};
     const api = gateway({...options, listener: 'api'});
-    const web = gateway({...options, listener: 'web'});
+    const webAccess = () => ({host: webPublishHost ?? webHost, source: webPublishHost !== undefined ? 'compose'
+      : webHostOverride !== undefined ? 'environment' : 'panel'});
+    const webServers = new Set();
+    const openWeb = async host => {
+      const server = gateway({...options, listener: 'web', webAccess, setWebAccess});
+      await listen(server, webPort, host);
+      webServers.add(server);
+      return server;
+    };
+    const retire = server => server.close(() => webServers.delete(server));
+    let web;
+    let changingWebAccess = false;
+    let stopping = false;
+    async function setWebAccess(lan) {
+      if (webHostOverride !== undefined || webPublishHost !== undefined) throw new HttpError(409, '请通过部署配置修改面板访问范围');
+      if (changingWebAccess || stopping) throw new HttpError(409, '面板监听正在切换，请稍后重试');
+      const host = lan ? '0.0.0.0' : '127.0.0.1';
+      if (host === webHost) return webAccess();
+      changingWebAccess = true;
+      try {
+        retire(web);
+        web = undefined;
+        web = await openWeb(host);
+        await savePrivate(webSettings, {lan});
+        webHost = host;
+        return webAccess();
+      } catch (error) {
+        if (web) retire(web);
+        if (!stopping) {
+          try { web = await openWeb(webHost); }
+          catch (restoreError) { console.error('无法恢复 Web UI 监听', restoreError.message); }
+        }
+        console.error('无法修改 Web UI 监听', error.message);
+        throw new HttpError(503, '无法切换面板访问范围，请检查监听端口和状态目录');
+      } finally {
+        if (stopping && web) {
+          web.close();
+          web.closeAllConnections();
+        }
+        changingWebAccess = false;
+      }
+    }
     const close = () => {
-      for (const server of [api, web]) {
+      stopping = true;
+      for (const server of [api, ...webServers]) {
         server.close();
         server.closeAllConnections();
       }
     };
     try {
-      await Promise.all([[api, port, apiHost], [web, webPort, webHost]].map(([server, number, host]) =>
-        new Promise((resolve, reject) => {
-          server.once('error', reject);
-          server.listen(number, host, resolve);
-        })));
+      await listen(api, port, apiHost);
+      web = await openWeb(webHost);
     } catch (error) { close(); throw error; }
     console.log('WUSTSwitch API · ' + apiBase + '\nWUSTSwitch Web UI · ' + webBase);
     if (session) session.ready.then(() => { if (session.status === 'restoring') void session.renew(); }).catch(error => console.error(error.message));

@@ -368,7 +368,7 @@ async function readHiAgentLogin(jar, referer, signal) {
 
 export async function establishHiAgentLogin(jar, referer, {signal} = {}) {
   const existing = await readHiAgentLogin(jar, referer, signal);
-  if (existing) return existing;
+  if (existing) return {user: existing};
 
   const redirectPath = new URL(market).pathname;
   const loginPage = hiagent + '/login?redirect_uri=' + encodeURIComponent(redirectPath);
@@ -407,11 +407,15 @@ export async function establishHiAgentLogin(jar, referer, {signal} = {}) {
   }
   const callback = await fetchSchool(jar, entry, {signal, follow: true, headers: {Referer: loginPage}});
   const landed = new URL(callback.url);
+  if (callback.ok && landed.origin === school && landed.pathname === '/authserver/login' &&
+      landed.searchParams.get('service') === hiAgentCASCallback) {
+    return {login: {url: landed, html: await callback.text()}};
+  }
   await callback.body?.cancel();
   if (!callback.ok || landed.origin !== hiagent) {
     throw new HttpError(503, 'aTrust 已通过，但学校未完成 HiAgent 的 CAS 回调');
   }
   const user = await readHiAgentLogin(jar, landed.href, signal);
   if (!user) throw new HttpError(503, 'HiAgent CAS 回调已返回，登录状态接口仍未确认会话');
-  return user;
+  return {user};
 }

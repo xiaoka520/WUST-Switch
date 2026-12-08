@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { get } from 'node:http';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { HiAgent } from '../src/hiagent.js';
@@ -26,8 +27,11 @@ function browserFixture() {
       }
       const payload = {
         ListModelByPublic: {Items: [{ID: 'native-model-id', Name: model, Type: 'text-generation',
-          Provider: 'volcengine', PublishSourceType: 'external', Property: {LLM: {Token: {ContextTokens: 1_024_000,
-            MaxTokens: {Max: 384_000}}}}}], Total: 1},
+          Provider: 'volcengine', PublishSourceType: 'external', Property: {LLM: {
+            API: {Chat: {Features: ['vision', 'vision-video', 'audio', 'reasoning-effort']}},
+            Token: {ContextTokens: 1_024_000, MaxTokens: {Max: 384_000}},
+            Reasoning: {Effort: {Types: ['low', 'high'], DefaultType: 'low'}, Switch: {DefaultType: 'disabled'}}
+          }}}], Total: 1},
         CreateConversation: {ConversationInfo: {ConversationID: 'conversation', ProjectList: [{SessionID: 'session'}]}},
         GetModelUserSettings: {ModelVersionConfiguration: {UserSettings: JSON.stringify([
           {Name: 'max_tokens', Type: 'Int'}, {Name: 'system_prompt', Type: 'Text'},
@@ -75,7 +79,15 @@ test('HiAgent 网关通过三种协议处理模型目录、文本和 SSE', async
   const visible = await (await request('/admin/models', undefined, undefined, webHost)).json();
   assert.equal(visible.models[0].context, 1_024_000);
   assert.equal(visible.models[0].output, 384_000);
-  assert.equal((await (await request('/v1/models')).json()).data[0].id, model);
+  assert.deepEqual(visible.models[0].reasoningEfforts, ['low', 'high']);
+  assert.deepEqual(visible.models[0].multimodalInputs, ['image', 'video', 'audio']);
+  const [discovered] = (await (await request('/v1/models')).json()).data;
+  assert.equal(discovered.id, model);
+  assert.deepEqual(discovered.supported_reasoning_efforts, ['low', 'high']);
+  assert.equal(discovered.default_reasoning_effort, 'low');
+  assert.equal(discovered.reasoning_enabled_by_default, false);
+  assert.deepEqual(discovered.architecture.input_modalities, ['text']);
+  assert.ok(discovered.supported_parameters.includes('reasoning_effort'));
   assert.equal((await (await request('/anthropic/v1/models')).json()).data[0].type, 'model');
   assert.equal((await (await request('/v1beta/models')).json()).models[0].name, 'models/' + model);
 
@@ -245,6 +257,48 @@ test('网关将 Seed、DSML 和原生工具流转成 OpenAI 调用，并用执�
   const multiple = await (await post({...input, stream: false})).json();
   assert.deepEqual(multiple.choices[0].message.tool_calls.map(item => JSON.parse(item.function.arguments).file_path), ['one.svg', 'two.svg']);
   assert.equal((await post({...input, stream: false, parallel_tool_calls: false})).status, 502);
+});
+
+test('桌面来源兼容只用于本机直连且使用 Bearer 密钥的 OpenAI API', async t => {
+  const config = {agent: new HiAgent(browserFixture()), key, adminToken: 'local-admin'};
+  const api = gateway(config);
+  const web = gateway({...config, listener: 'web'});
+  t.after(() => {
+    for (const server of [api, web]) { server.closeAllConnections(); server.close(); }
+  });
+  await Promise.all([api, web].map(server => {
+    server.listen(0, '127.0.0.1');
+    return once(server, 'listening');
+  }));
+  const apiBase = 'http://127.0.0.1:' + api.address().port;
+  const webBase = 'http://127.0.0.1:' + web.address().port;
+  const originHeaders = origin => ({Origin: origin, 'Sec-Fetch-Site': 'cross-site'});
+  const authenticated = {Authorization: 'Bearer ' + key};
+  for (const origin of ['null', 'file://', 'app://', 'app://chatbox', 'http://localhost:52100']) {
+    const response = await fetch(apiBase + '/v1/models', {headers: {...authenticated, ...originHeaders(origin)}});
+    assert.equal(response.status, 200, origin);
+    assert.equal(response.headers.get('access-control-allow-origin'), null);
+    assert.equal((await response.json()).data[0].id, model);
+  }
+  const chat = await fetch(apiBase + '/v1/chat/completions', {method: 'POST',
+    headers: {...authenticated, ...originHeaders('null'), 'Content-Type': 'application/json'},
+    body: JSON.stringify({model, stream: false, messages: [{role: 'user', content: '你好'}]})});
+  assert.equal(chat.status, 200);
+  assert.equal((await chat.json()).choices[0].message.content, '你好！再见');
+
+  const desktop = originHeaders('null');
+  assert.equal((await fetch(apiBase + '/v1/models', {headers: desktop})).status, 403);
+  assert.equal((await fetch(apiBase + '/v1/models', {headers: {...desktop, Authorization: 'Bearer wrong'}})).status, 401);
+  const forwardedHost = await new Promise((resolve, reject) => {
+    get(apiBase + '/v1/models', {headers: {...desktop, ...authenticated, Host: 'gateway.example.test'}}, response => {
+      response.resume();
+      resolve(response.statusCode);
+    }).on('error', reject);
+  });
+  assert.equal(forwardedHost, 403);
+  assert.equal((await fetch(apiBase + '/v1/models', {headers: {...authenticated, ...originHeaders('https://example.test')}})).status, 403);
+  assert.equal((await fetch(apiBase + '/anthropic/v1/models', {headers: {...desktop, ...authenticated}})).status, 403);
+  assert.equal((await fetch(webBase + '/admin/status', {headers: {...desktop, 'x-ws-admin': 'local-admin'}})).status, 403);
 });
 
 test('上游突然中断不会被报告成完整回复', async () => {

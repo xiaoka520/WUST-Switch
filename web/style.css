@@ -41,7 +41,10 @@ p { margin: 7px 0 0; color: var(--faint); font-size: 14px; line-height: 1.6; }
 table { width: 100%; text-align: left; border-collapse: collapse; font-size: 14px; }
 th, td { border-bottom: 1px solid var(--border); padding: 11px 10px; }
 th { font-size: 12px; color: var(--faint); white-space: nowrap; }
-td:nth-child(2), td:nth-child(3) { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.catalog td:nth-child(4), .catalog td:nth-child(5) { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.catalog td:first-child { overflow-wrap: anywhere; min-width: 9em; }
+.catalog td:nth-child(2) { min-width: 8em; }
+#catalog-note { font-size: 12px; }
 tbody tr:last-child > td { border-bottom: 0; }
 .placeholder { text-align: center; color: var(--faint); padding: 30px 12px; }
 form { display: grid; gap: 8px; }
@@ -55,6 +58,7 @@ input, select { background: #111721; border: 1px solid #374354; color: var(--tex
 button { cursor: pointer; background: var(--accent); color: #23190d; border: 1px solid transparent; font-weight: 640; white-space: nowrap; }
 button.secondary { background: #212936; border-color: #3b4859; color: var(--text); }
 button[aria-pressed="true"] { color: var(--accent); border-color: #a67c4a; background: #33291e; }
+button[role="switch"][aria-checked="true"] { color: var(--accent); border-color: #a67c4a; background: #33291e; }
 button:disabled { opacity: .48; cursor: default; }
 button:not(:disabled):hover { filter: brightness(1.16); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
@@ -76,6 +80,7 @@ code { font-family: ui-monospace, "SF Mono", monospace; font-size: 13px; }
 
 [hidden] { display: none !important; }
 .actions { flex-wrap: wrap; }
+.web-access { border-top: 1px solid var(--border); margin-top: 16px; padding-top: 12px; }
 .key-output, #registration-verification { display: grid; gap: 8px; margin-top: 10px; }
 
 #slider-picture, #slider-track { width: min(280px, 100%); border-radius: 7px; }

@@ -9,6 +9,7 @@ COPY web ./web
 ENV WS_CREDENTIAL_KEY_FILE=/credentials/master-key \
     WS_STATE_DIR=/data \
     WS_API_BIND_HOST=0.0.0.0 \
+    WS_WEB_BIND_HOST=0.0.0.0 \
     WS_PORT=8765
 
 USER node

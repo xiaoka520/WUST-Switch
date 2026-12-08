@@ -254,7 +254,7 @@ export class SchoolSession {
         await app.body?.cancel();
         const url = new URL(app.url);
         this.#layers.atrust = 'authenticated';
-        return {jar, url, verifiedLanding: url};
+        return {jar, url, hiAgentLanding: url};
       }
       const candidates = [...(Array.isArray(data?.firstAuth) ? data.firstAuth : []),
         ...(Array.isArray(data?.authServerInfoList) ? data.authServerInfoList.map(item => item.loginUrl) : [])];
@@ -279,23 +279,27 @@ export class SchoolSession {
       }
     }
     if (url.origin === school && url.pathname === loginPath) {
-      casService(url.searchParams.get('service'));
-      const fingerprint = await cookie(jar, school + '/authserver/bfp/info', 'MULTIFACTOR_BROWSER_FINGERPRINT');
-      if (!fingerprint) {
-        const bfp = await this.#fetch(jar, school + '/authserver/bfp/info?bfp=' + randomBytes(16).toString('hex'),
-          {headers: ajax(url)});
-        await bfp.body?.cancel();
-      }
-      this.#layers.cas = 'required';
+      await this.#prepareCASPage(jar, url);
       return {jar, url, continuation, html: await landing.text()};
     }
     if (landing.ok && (url.origin === hiagent || url.origin === trust) && this.#layers.atrust === 'checking') this.#layers.cas = 'authenticated';
-    const verifiedLanding = landing.ok && url.origin === hiagent ? url : undefined;
+    const hiAgentLanding = landing.ok && url.origin === hiagent ? url : undefined;
     const returnedFromCAS = landing.ok && url.origin === trust && url.pathname === '/portal/shortcut.html' &&
       ['nextService', 'data', 'err_info'].some(field => url.searchParams.has(field));
     const handoff = returnedFromCAS ? {referer: url, expires: Date.now() + 120_000} : undefined;
     await landing.body?.cancel();
-    return {jar, url, continuation, verifiedLanding, handoff};
+    return {jar, url, continuation, hiAgentLanding, handoff};
+  }
+
+  async #prepareCASPage(jar, url) {
+    casService(url.searchParams.get('service'));
+    const fingerprint = await cookie(jar, school + '/authserver/bfp/info', 'MULTIFACTOR_BROWSER_FINGERPRINT');
+    if (!fingerprint) {
+      const bfp = await this.#fetch(jar, school + '/authserver/bfp/info?bfp=' + randomBytes(16).toString('hex'),
+        {headers: ajax(url)});
+      await bfp.body?.cancel();
+    }
+    this.#layers.cas = 'required';
   }
 
   async #mfa(pending, html, url) {
@@ -350,7 +354,7 @@ export class SchoolSession {
     }
     await response.body?.cancel();
     if (!response.ok || url.origin === school) throw new HttpError(503, '学校登录回调未完成（HTTP ' + response.status + '）');
-    if (url.origin === hiagent) pending.verifiedLanding = url;
+    if (url.origin === hiagent) pending.hiAgentLanding = url;
     this.#layers.cas = 'authenticated';
     // CAS accepted the sign-in. Keep the candidate jar temporarily for a handoff retry.
     pending.expires = Date.now() + 120_000;
@@ -361,20 +365,39 @@ export class SchoolSession {
     return this.#activate(pending);
   }
 
-  async #activate(pending) {
+  async #activate(pending, method) {
     this.#active();
     let layer = 'atrust';
     try {
-      if (!pending.verifiedLanding) {
+      if (!pending.hiAgentLanding) {
         const landing = await openHiAgent(pending.jar, {continuation: pending.continuation,
           referer: pending.handoff?.referer, handoff: pending.handoff, signal: this.#controller?.signal});
-        pending.verifiedLanding = new URL(landing.url);
+        pending.hiAgentLanding = new URL(landing.url);
         await landing.body?.cancel();
       }
       this.#layers.atrust = 'authenticated';
       layer = 'hiagent';
-      const referer = pending.verifiedLanding.href;
-      const user = await establishHiAgentLogin(pending.jar, referer, {signal: this.#controller?.signal});
+      const referer = pending.hiAgentLanding.href;
+      const {user, login} = await establishHiAgentLogin(pending.jar, referer, {signal: this.#controller?.signal});
+      if (login) {
+        layer = 'cas';
+        this.#layers.hiagent = 'required';
+        const next = {jar: pending.jar, ...login, automatic: pending.automatic, expected: pending.expected,
+          expires: Date.now() + 300_000};
+        if (this.#recovery === pending) this.#recovery = undefined;
+        if (method === 'password' || (pending.form && casService(pending.url.searchParams.get('service')).href !==
+            casService(next.url.searchParams.get('service')).href)) {
+          await this.#prepareCASPage(next.jar, next.url);
+          return this.#preparePassword(next);
+        }
+        if (this.#hasPasskey && !pending.passkeyID && (method === 'passkey' || pending.automatic)) {
+          await this.#prepareCASPage(next.jar, next.url);
+          return this.#loginWithPasskey(next, method === 'passkey');
+        }
+        const error = new HttpError(503, 'HiAgent 仍需要学校认证，请重新登录');
+        error.authRequired = true;
+        throw error;
+      }
       const identity = {account: pending.account ?? pending.expected?.account, hiagentUserID: String(user.ID),
         schoolUserID: pending.expected?.schoolUserID};
       if (pending.expected && !this.#matches(pending.expected, identity)) {
@@ -459,23 +482,24 @@ export class SchoolSession {
 
   async startLogin() {
     return this.#exclusive(async () => {
-      if (this.#pending?.handoff?.expires > Date.now()) return this.#activate(this.#pending);
+      if (this.#pending?.handoff?.expires > Date.now()) return this.#activate(this.#pending, 'password');
       if (this.#pending?.expires > Date.now() && this.#pending.slider) {
         return {state: 'slider', slider: this.#pending.slider.display};
       }
       // Try a separate jar so a failed sign-in cannot replace a working session.
       this.#pending = undefined;
       const pending = await this.#cas(newJar());
-      if (pending.verifiedLanding || pending.handoff) return this.#activate(pending);
-      if (pending.url.origin !== school || pending.url.pathname !== loginPath) {
-        throw new HttpError(502, '学校未返回统一认证表单');
-      }
-      pending.form = casForm(pending.html, pending.url, 'password');
-      pending.expires = Date.now() + 300_000;
-      this.#pending = pending;
-      if (this.status !== 'ready') this.status = 'password';
-      return {state: 'password'};
+      if (pending.hiAgentLanding || pending.handoff) return this.#activate(pending, 'password');
+      return this.#preparePassword(pending);
     });
+  }
+
+  #preparePassword(pending) {
+    const {url, html} = pending;
+    if (url.origin !== school || url.pathname !== loginPath) throw new HttpError(502, '学校未返回统一认证表单');
+    this.#pending = {...pending, form: casForm(html, url, 'password'), expires: Date.now() + 300_000};
+    if (this.status !== 'ready') this.status = 'password';
+    return {state: 'password'};
   }
 
   async password(input, signal) {
@@ -716,7 +740,7 @@ export class SchoolSession {
         pending.automatic = true;
         pending.expected = this.#identity;
         pending.expires = Date.now() + 300_000;
-        if (pending.verifiedLanding || pending.handoff) return (await this.#activate(pending)).state === 'ready';
+        if (pending.hiAgentLanding || pending.handoff) return (await this.#activate(pending)).state === 'ready';
         // A reusable school session is tried first. When fresh authentication is
         // required, the bound passkey is the first unattended credential.
         if (this.#hasPasskey) return (await this.#loginWithPasskey(pending, false)).state === 'ready';
@@ -857,7 +881,7 @@ export class SchoolSession {
       const pending = await this.#cas(newJar(this.jar.serializeSync()));
       pending.expected = this.#identity;
       pending.expires = Date.now() + 300_000;
-      if (pending.verifiedLanding || pending.handoff) return this.#activate(pending);
+      if (pending.hiAgentLanding || pending.handoff) return this.#activate(pending, 'passkey');
       return this.#loginWithPasskey(pending, true);
     });
   }
