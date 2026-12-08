@@ -9,7 +9,6 @@ let checkedKey = false;
 let loading = false;
 let active = 'openai';
 let catalog = [];
-let enrolling = false;
 let sliderDrag;
 
 const formats = {
@@ -41,6 +40,7 @@ function toggle() {
   get('refresh').disabled = loading || !ready;
   get('generate-key').disabled = loading || !ready;
   get('passkey').disabled = loading || !ready;
+  get('passkey-login').disabled = loading;
   get('submit-password').disabled = loading;
   get('slider-submit').disabled = loading || !sliderDrag;
   get('send').disabled = loading || !ready || !catalog.length || !key;
@@ -57,6 +57,7 @@ function setStatus(result) {
   get('connected-actions').hidden = !ready;
   get('passkey-login').hidden = !result.passkeyRegistered || ready;
   get('passkey').hidden = mode !== 'hiagent' || result.passkeyRegistered;
+  get('passkey').textContent = result.passkeyNeedsRegistration ? '重新登记通行密钥' : '登记通行密钥';
   get('credential').hidden = !result.passkeyLabel;
   get('passkey-name').textContent = result.passkeyLabel ?? '';
   checkedKey = result.apiKeyCreated;
@@ -264,20 +265,16 @@ get('mfa').addEventListener('submit', event => {
   });
 });
 
-function showPasskeyForm(register) {
-  enrolling = register;
-  get('enrollment-fields').hidden = !register;
-  get('passkey-submit').textContent = register ? '登记学校通行密钥' : '通行密钥登录';
-  showForm('passkey-form');
-}
-get('passkey-login').addEventListener('click', () => showPasskeyForm(false));
+get('passkey-login').addEventListener('click', () => run(async () => {
+  await loggedIn(await call('/admin/passkey/login', {}));
+}));
 get('passkey').addEventListener('click', () => run(async () => {
   const data = await call('/admin/passkey', {});
   const names = {phone: '短信验证码', email: '邮箱验证码', otp: '安全令牌 OTP'};
   get('registration-mode').replaceChildren(...data.methods.map(method => new Option(names[method], method)));
   get('registration-verification').hidden = !data.methods.length;
   get('registration-send').hidden = get('registration-mode').value === 'otp';
-  showPasskeyForm(true);
+  showForm('passkey-form');
 }));
 get('registration-mode').addEventListener('change', () => {
   get('registration-send').hidden = get('registration-mode').value === 'otp';
@@ -289,17 +286,11 @@ get('registration-send').addEventListener('click', () => run(async () => {
 get('passkey-form').addEventListener('submit', event => {
   event.preventDefault();
   void run(async () => {
-    const pin = get('pin').value;
-    const confirm = get('pin-confirm').value;
-    get('pin').value = '';
-    get('pin-confirm').value = '';
-    if (enrolling) {
-      await call('/admin/passkey/finish', {pin, confirm, method: get('registration-mode').value, code: get('registration-code').value});
-      get('registration-code').value = '';
-      showForm();
-      setStatus(await call('/admin/status'));
-      feedback('学校通行密钥已登记。');
-    } else await loggedIn(await call('/admin/passkey/login', {pin}));
+    await call('/admin/passkey/finish', {method: get('registration-mode').value, code: get('registration-code').value});
+    get('registration-code').value = '';
+    showForm();
+    setStatus(await call('/admin/status'));
+    feedback('学校通行密钥已登记。');
   });
 });
 

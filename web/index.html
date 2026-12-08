@@ -93,18 +93,12 @@
               <button type="submit">验证并登录</button>
             </form>
             <form id="passkey-form" hidden>
-              <label for="pin">通行密钥口令</label>
-              <input id="pin" type="password" autocomplete="off" minlength="12" maxlength="128" required>
-              <div id="enrollment-fields" hidden>
-                <label for="pin-confirm">确认通行密钥口令</label>
-                <input id="pin-confirm" type="password" autocomplete="off">
-                <div id="registration-verification" hidden>
-                  <label for="registration-mode">登记验证方式</label><select id="registration-mode"></select>
-                  <div class="form-row"><input id="registration-code" inputmode="numeric" autocomplete="one-time-code" placeholder="验证码">
-                    <button class="secondary" id="registration-send" type="button">获取验证码</button></div>
-                </div>
+              <div id="registration-verification" hidden>
+                <label for="registration-mode">登记验证方式</label><select id="registration-mode"></select>
+                <div class="form-row"><input id="registration-code" inputmode="numeric" autocomplete="one-time-code" placeholder="验证码">
+                  <button class="secondary" id="registration-send" type="button">获取验证码</button></div>
               </div>
-              <button id="passkey-submit" type="submit">通行密钥登录</button>
+              <button type="submit">登记学校通行密钥</button>
             </form>
             <section id="connected-actions" class="school" hidden>
               <div class="actions">

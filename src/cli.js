@@ -72,8 +72,7 @@ async function chooseMethod(question, methods, selected) {
 async function terminalLogin(request, question, passkey, webBase) {
   let result;
   if (passkey) {
-    const pin = await question('通行密钥口令：', true);
-    result = await requestJSON(request, '/admin/passkey/login', {pin});
+    result = await requestJSON(request, '/admin/passkey/login', {});
   } else {
     const prep = await requestJSON(request, '/admin/login', {});
     if (prep.state !== 'password') { result = prep; }
@@ -88,6 +87,10 @@ async function terminalLogin(request, question, passkey, webBase) {
     return;
   }
   if (result.verification) {
+    if (!question) {
+      console.log('在面板完成学校二次验证：' + webBase);
+      return;
+    }
     const method = await chooseMethod(question, result.verification.methods, result.verification.selected);
     if (method !== '10') await requestJSON(request, '/admin/login/code/send', {method});
     const code = await question('学校验证码：');
@@ -107,9 +110,7 @@ async function terminalEnroll(request, question) {
     if (method !== 'otp') await requestJSON(request, '/admin/passkey/code', {method});
     code = await question('登记验证码：');
   }
-  const pin = await question('通行密钥口令（至少 12 个字符）：', true);
-  const confirm = await question('确认通行密钥口令：', true);
-  const enrolled = await requestJSON(request, '/admin/passkey/finish', {method, code, pin, confirm});
+  const enrolled = await requestJSON(request, '/admin/passkey/finish', {method, code});
   console.log('学校通行密钥已登记 · ' + enrolled.label);
 }
 
@@ -218,11 +219,13 @@ async function main() {
     if (values.passkey && values.password) throw new Error('请选择一种学校登录方式');
     const state = await requestJSON(request, '/admin/status');
     if (command === 'passkey' && state.state !== 'ready') throw new Error('请先登录学校');
+    const usePasskey = !values.password && (values.passkey || state.passkeyRegistered);
     if (!process.stdin.isTTY || !process.stdout.isTTY) {
-      console.log(command === 'login' ? '在面板完成学校登录：' + webBase : '在面板登记学校通行密钥：' + webBase);
+      if (command === 'login' && usePasskey) await terminalLogin(request, null, true, webBase);
+      else console.log(command === 'login' ? '在面板完成学校登录：' + webBase : '在面板登记学校通行密钥：' + webBase);
     } else if (command === 'login') {
       if (state.state === 'ready') console.log('学校会话可用。运行 key 生成网关 API 密钥。');
-      else await terminalAuth(question => terminalLogin(request, question, !values.password && (values.passkey || state.passkeyRegistered), webBase));
+      else await terminalAuth(question => terminalLogin(request, question, usePasskey, webBase));
     } else await terminalAuth(question => terminalEnroll(request, question));
   } else if (['models', 'refresh'].includes(command)) {
     const response = command === 'refresh' ? await request('/admin/refresh', {}) : await request('/admin/models');

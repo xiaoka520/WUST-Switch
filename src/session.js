@@ -59,6 +59,8 @@ export class SchoolSession {
   #lastRenewal = 0;
   #credential;
 
+  get #hasPasskey() { return Boolean(this.#credential?.binding && this.#credential?.privateKey); }
+
   constructor(directory, label) {
     this.label = label;
     this.cookieFile = join(directory, 'school-session.json');
@@ -75,11 +77,13 @@ export class SchoolSession {
       this.status = 'restoring';
     }
     this.#credential = await readPrivate(this.passkeyFile);
+    if (this.#hasPasskey) this.status = 'restoring';
   }
 
   async publicState() {
     await this.ready;
-    return {state: this.status, passkeyRegistered: Boolean(this.#credential?.binding),
+    return {state: this.status, passkeyRegistered: this.#hasPasskey,
+      passkeyNeedsRegistration: Boolean(this.#credential?.binding && !this.#hasPasskey),
       slider: this.#pending?.expires > Date.now() ? this.#pending.slider?.display : undefined,
       verification: this.#pending?.reauth && this.#publicMFA(this.#pending.reauth)};
   }
@@ -359,7 +363,7 @@ export class SchoolSession {
   async #ensure() {
     await this.ready;
     if (this.status === 'ready') return;
-    if (this.status === 'restoring') { await this.renew(); }
+    if (this.status === 'restoring' || this.status === 'passkey') await this.renew();
     if (this.status !== 'ready') throw new HttpError(503, '请先在网关面板登录学校');
   }
 
@@ -387,17 +391,15 @@ export class SchoolSession {
 
   async renew() {
     if (this.#renewal) return this.#renewal;
-    if (!this.#trustedSession || this.#working || this.#pending || Date.now() - this.#lastRenewal < 30_000) return false;
+    if ((!this.#trustedSession && !this.#hasPasskey) || this.#working || this.#pending || Date.now() - this.#lastRenewal < 30_000) return false;
     this.#lastRenewal = Date.now();
     this.#renewal = (async () => {
       try {
         const pending = await this.#cas(newJar(this.jar.serializeSync()));
-        if (pending.url.origin === hiagent) {
-          await this.#activate(pending);
-          return true;
-        }
+        if (pending.url.origin === hiagent) return (await this.#activate(pending)).state === 'ready';
+        if (this.#hasPasskey) return (await this.#loginWithPasskey(pending, false)).state === 'ready';
       } catch {}
-      this.status = this.#credential?.binding ? 'passkey' : 'stopped';
+      if (this.status !== 'handoff') this.status = this.#hasPasskey ? 'passkey' : 'stopped';
       return false;
     })().finally(() => { this.#renewal = undefined; });
     return this.#renewal;
@@ -444,7 +446,7 @@ export class SchoolSession {
   async preparePasskey() {
     await this.#ensure();
     return this.#exclusive(async () => {
-      if (this.#credential?.binding) throw new HttpError(409, '此网关已登记学校通行密钥');
+      if (this.#hasPasskey) throw new HttpError(409, '此网关已登记学校通行密钥');
       if (this.#credential?.uncertain) throw new HttpError(409, '上次登记未返回结果，请先核对学校设备记录');
       const page = await fetchSchool(this.jar, personal, {follow: true});
       await page.body?.cancel();
@@ -477,13 +479,11 @@ export class SchoolSession {
     });
   }
 
-  async enroll({method, code, pin, confirm} = {}) {
+  async enroll({method, code} = {}) {
     return this.#exclusive(async () => {
       const flow = this.#registration;
-      if (!flow || this.#credential) throw new HttpError(400, '请重新准备通行密钥登记');
-      if (pin !== confirm || typeof pin !== 'string' || pin.length < 12 || pin.length > 128) {
-        throw new HttpError(400, '请输入相同的通行密钥口令，至少 12 个字符');
-      }
+      const previous = this.#credential;
+      if (!flow || this.#hasPasskey || previous?.uncertain) throw new HttpError(400, '请重新准备通行密钥登记');
       if (!flow.verified) {
         if (!flow.methods.includes(method) || typeof code !== 'string' || !/^\d{4,12}$/.test(code)) {
           throw new HttpError(400, '学校需要登记验证码');
@@ -493,7 +493,7 @@ export class SchoolSession {
       }
       const start = (await this.#personalOK('/accountSecurity/startRegister'))?.request;
       if (!start?.requestId) throw new HttpError(502, '学校未提供通行密钥注册挑战');
-      const {record, credential} = await createPasskey(start.publicKeyCredentialCreationOptions, pin);
+      const {record, credential} = createPasskey(start.publicKeyCredentialCreationOptions);
       const pending = {...record, uncertain: true};
       await savePrivate(this.passkeyFile, pending);
       this.#credential = pending;
@@ -502,8 +502,9 @@ export class SchoolSession {
           sessionToken: start.sessionToken ?? null, credential})
       }});
       if (String(result.code) !== '0') {
-        await unlink(this.passkeyFile);
-        this.#credential = undefined;
+        if (previous) await savePrivate(this.passkeyFile, previous);
+        else await unlink(this.passkeyFile);
+        this.#credential = previous;
         throw new HttpError(400, '学校拒绝登记通行密钥');
       }
       const {result: userID, anonbiometricsd: deviceID} = result.datas ?? {};
@@ -516,23 +517,27 @@ export class SchoolSession {
     });
   }
 
-  async passkeyLogin({pin} = {}) {
+  async passkeyLogin() {
     return this.#exclusive(async () => {
-      const record = this.#credential;
-      if (!record?.binding) throw new HttpError(400, '请先登录并登记学校通行密钥');
+      if (!this.#hasPasskey) throw new HttpError(400, '请先用学校账号登录并登记通行密钥');
       const pending = await this.#cas(newJar(this.jar.serializeSync()));
       if (pending.url.origin === hiagent) return this.#activate(pending);
-      if (pending.url.origin !== school || pending.url.pathname !== loginPath) throw new HttpError(502, '学校未返回通行密钥登录表单');
-      const form = casForm(pending.html, pending.url, 'passkey');
-      const response = await fetchSchool(pending.jar, school + '/authserver/startAssertion', {method: 'POST',
-        headers: {...ajax(pending.url), 'Content-Type': 'application/json;charset=utf-8'},
-        body: JSON.stringify({userId: record.binding.userID, id: record.binding.deviceID})});
-      const challenge = (await readJSON(response)).result?.request;
-      if (!challenge?.requestId) throw new HttpError(502, '学校未返回通行密钥挑战');
-      const credential = await assertPasskey(challenge.publicKeyCredentialRequestOptions, record, pin);
-      return this.#land(pending, await postForm(pending.jar, pending.url, {...form.fields, username: record.binding.userID,
-        responseJson: JSON.stringify({requestId: challenge.requestId, sessionToken: challenge.sessionToken ?? null, credential})},
-      {follow: true}));
+      return this.#loginWithPasskey(pending, true);
     });
+  }
+
+  async #loginWithPasskey(pending, userPresent) {
+    const record = this.#credential;
+    if (pending.url.origin !== school || pending.url.pathname !== loginPath) throw new HttpError(502, '学校未返回通行密钥登录表单');
+    const form = casForm(pending.html, pending.url, 'passkey');
+    const response = await fetchSchool(pending.jar, school + '/authserver/startAssertion', {method: 'POST',
+      headers: {...ajax(pending.url), 'Content-Type': 'application/json;charset=utf-8'},
+      body: JSON.stringify({userId: record.binding.userID, id: record.binding.deviceID})});
+    const challenge = (await readJSON(response)).result?.request;
+    if (!challenge?.requestId) throw new HttpError(502, '学校未返回通行密钥挑战');
+    const credential = assertPasskey(challenge.publicKeyCredentialRequestOptions, record, {userPresent});
+    return this.#land(pending, await postForm(pending.jar, pending.url, {...form.fields, username: record.binding.userID,
+      responseJson: JSON.stringify({requestId: challenge.requestId, sessionToken: challenge.sessionToken ?? null, credential})},
+    {follow: true}));
   }
 }

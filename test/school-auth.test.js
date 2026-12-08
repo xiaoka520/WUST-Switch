@@ -1,12 +1,16 @@
 import { once } from 'node:events';
 import { request } from 'node:http';
-import { createHash } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, verify } from 'node:crypto';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { gateway } from '../src/server.js';
 import { assertPasskey, createPasskey } from '../src/school-passkey.js';
 import { schoolNeedsSlider } from '../src/school-slider.js';
-import { newJar, school, schoolLoginRejection } from '../src/school-http.js';
+import { market, newJar, school, schoolLoginRejection } from '../src/school-http.js';
+import { SchoolSession, savePrivate } from '../src/session.js';
 
 test('同一管理会话先登录再签发网关密钥', async t => {
   const schoolSession = {
@@ -64,17 +68,67 @@ test('同一管理会话先登录再签发网关密钥', async t => {
   assert.equal((await fetch(host + '/admin/status', {headers: {Authorization: 'Bearer ws_fixture'}})).status, 401);
 });
 
-test('学校通行密钥验证口令和 relying party', async () => {
-  const pin = 'portable fixture passphrase';
+test('通行密钥无需口令即可签名，并遵守学校的身份核验要求', () => {
   const challenge = Buffer.alloc(32, 11).toString('base64url');
-  const {record, credential} = await createPasskey({rp: {id: 'auth.wust.edu.cn'},
-    user: {id: 'YWJj'}, challenge, pubKeyCredParams: [{type: 'public-key', alg: -7}]}, pin);
+  const options = {rp: {id: 'auth.wust.edu.cn'}, user: {id: 'YWJj'}, challenge, pubKeyCredParams: [{type: 'public-key', alg: -7}]};
+  const {record, credential} = createPasskey(options);
   assert.equal(record.id, credential.id);
-  await assert.rejects(assertPasskey({challenge}, record, 'invalid passphrase'), /口令错误/);
-  await assert.rejects(assertPasskey({challenge, rpId: 'example.com'}, record, pin), /挑战无效/);
-  const assertion = await assertPasskey({challenge, allowCredentials: [{type: 'public-key', id: record.id}]}, record, pin);
-  assert.equal(Buffer.from(assertion.response.authenticatorData, 'base64url')[32], 0x05);
-  assert.ok(Buffer.from(assertion.response.signature, 'base64url').length > 60);
+  assert.throws(() => createPasskey({...options, authenticatorSelection: {userVerification: 'required'}}), /核验操作者身份/);
+  assert.throws(() => assertPasskey({challenge, userVerification: 'required'}, record), /核验操作者身份/);
+  assert.throws(() => assertPasskey({challenge, rpId: 'example.com'}, record), /挑战无效/);
+  const request = {challenge, allowCredentials: [{type: 'public-key', id: record.id}]};
+  const {authenticatorData, clientDataJSON, signature} = assertPasskey(request, record).response;
+  const data = Buffer.from(authenticatorData, 'base64url');
+  const clientHash = createHash('sha256').update(Buffer.from(clientDataJSON, 'base64url')).digest();
+  const publicKey = createPublicKey(createPrivateKey({key: Buffer.from(record.privateKey, 'base64url'),
+    format: 'der', type: 'pkcs8'}));
+  assert.equal(data[32], 0x00);
+  const explicit = assertPasskey(request, record, {userPresent: true});
+  assert.equal(Buffer.from(explicit.response.authenticatorData, 'base64url')[32], 0x01);
+  assert.ok(verify('sha256', Buffer.concat([data, clientHash]), publicKey, Buffer.from(signature, 'base64url')));
+});
+
+test('网关重启后能用已登记的通行密钥自动恢复会话', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'wust-passkey-test-'));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const challenge = Buffer.alloc(32, 11).toString('base64url');
+  const {record} = createPasskey({rp: {id: 'auth.wust.edu.cn'}, user: {id: 'YWJj'},
+    challenge, pubKeyCredParams: [{type: 'public-key', alg: -7}]});
+  const file = join(directory, 'school-passkey.json');
+  await savePrivate(file, {...record, binding: {userID: 'fixture-user', deviceID: 'fixture-device'}});
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+
+  const login = school + '/authserver/login?service=' + encodeURIComponent('https://hiagent.wust.edu.cn/api/auth/callback');
+  const redirect = target => new Response(null, {status: 302, headers: {Location: target}});
+  let signed = 0;
+  t.mock.method(globalThis, 'fetch', async (url, {method, body}) => {
+    let response;
+    if (url.href === market) response = signed ? new Response(null) : redirect(login);
+    else if (url.href === login && method === 'GET') response = new Response(
+      '<div id="fidoLoginDiv"><form method="post" action="/authserver/login">' +
+      '<input type="hidden" name="execution" value="fixture"><input type="hidden" name="_eventId" value="submit"></form></div>');
+    else if (url.pathname === '/authserver/bfp/info') response = new Response(null);
+    else if (url.pathname === '/authserver/startAssertion') {
+      assert.deepEqual(JSON.parse(body), {userId: 'fixture-user', id: 'fixture-device'});
+      response = Response.json({result: {request: {requestId: 'fixture', publicKeyCredentialRequestOptions: {challenge}}}});
+    } else if (url.href === login && method === 'POST') {
+      const assertion = JSON.parse(new URLSearchParams(body).get('responseJson')).credential;
+      assert.equal(assertion.id, record.id);
+      assert.equal(Buffer.from(assertion.response.authenticatorData, 'base64url')[32], 0);
+      signed += 1;
+      response = redirect(market);
+    } else if (url.pathname === '/api/auth/checkLogin') {
+      response = Response.json({Result: {ID: 'fixture-user', FakeToken: 'fixture-token'}});
+    } else if (url.pathname === '/api/aigw') response = Response.json({Result: {Items: []}});
+    else assert.fail('unexpected request to ' + url.pathname);
+    Object.defineProperty(response, 'url', {value: url.href});
+    return response;
+  });
+  const session = new SchoolSession(directory, 'WS ABC234');
+  assert.equal((await session.publicState()).state, 'restoring');
+  assert.deepEqual(await Promise.all([session.renew(), session.renew()]), [true, true]);
+  assert.equal((await session.publicState()).state, 'ready');
+  assert.equal(signed, 1);
 });
 
 test('只在学校可见提示明确拒绝时归因为账密错误', () => {
