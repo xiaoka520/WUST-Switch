@@ -123,11 +123,92 @@ test('HiAgent 网关通过三种协议处理模型目录、文本和 SSE', async
   const gemStream = await request(gemPath + ':streamGenerateContent?alt=sse', gem, gemHeaders);
   assert.match(await gemStream.text(), /"finishReason":"STOP"/);
 
-  const invalid = await request('/v1/chat/completions', {...input, tools, tool_choice: 'required'});
+  const invalid = await request('/v1/chat/completions', {...input, tools: [], tool_choice: 'required'});
   assert.equal(invalid.status, 400);
   assert.equal((await request('/v1/chat/completions', {...input, store: true})).status, 400);
   const unknown = await request('/v1/messages', {...anth, model: 'missing'}, anthHeaders);
   assert.equal(unknown.status, 404);
+});
+
+test('网关将 Seed、DSML 和原生工具流转成 OpenAI 调用，并用执行结果继续对话', async t => {
+  const browser = browserFixture();
+  const request = browser.request.bind(browser);
+  let turn = 'seed';
+  browser.request = async (...args) => {
+    if (!args[0].includes('Action=Chat&')) return request(...args);
+    return (async function* () {
+      const frame = delta => 'data: ' + JSON.stringify({choices: [{delta}]}) + '\n\n';
+      if (turn === 'seed') {
+        for (const content of ['准备保存。<se', 'ed:tool_call><function name="write">',
+          '<parameter name="file_path" string="true">penguin.svg</parameter>',
+          '<parameter name="content" string="true">&lt;svg&gt;&lt;/svg&gt;</parameter>', '</function></seed:tool_call>']) {
+          yield frame({content});
+        }
+      } else if (turn === 'dsml') {
+        yield frame({content: '<｜｜DS'});
+        yield frame({content: 'ML｜｜ calls>\n<｜｜DSML｜｜ invoke name="write">\n' +
+          '<｜｜DSML｜｜ parameter name="file_path" string="true">penguin.svg</｜｜DSML｜｜ parameter>\n' +
+          '<｜｜DSML｜｜ parameter name="content" string="true"><svg></svg></｜｜DSML｜｜ parameter>\n' +
+          '</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'});
+      } else if (turn === 'native') {
+        yield frame({tool_calls: [{index: 0, type: 'function', function: {name: 'write', arguments: '{"file_path":'}}]});
+        yield frame({tool_calls: [{index: 0, function: {arguments: '"penguin.svg","content":"<svg></svg>"}'}}]});
+      } else if (turn === 'invalid') {
+        yield frame({content: '<wust_tool_calls>[{"name":"write","arguments":{"file_path":"penguin.svg","content":42}}]</wust_tool_calls>'});
+      } else if (turn === 'pwd') {
+        yield frame({content: '<seed:tool_call><function name="bash">' +
+          '<parameter name="command" string="true">pwd</parameter></function></seed:tool_call>'});
+      } else if (turn === 'shell') {
+        yield frame({content: '<wust_tool_calls>[{"name":"bash","arguments":{"command":"echo test"}}]</wust_tool_calls>'});
+      } else yield frame({content: '已保存。'});
+      yield 'data: [DONE]\n\n';
+    })();
+  };
+  const service = gateway({agent: new HiAgent(browser), key});
+  t.after(() => { service.closeAllConnections(); service.close(); });
+  service.listen(0, '127.0.0.1');
+  await once(service, 'listening');
+  const write = {type: 'function', function: {name: 'write', parameters: {type: 'object',
+    properties: {file_path: {type: 'string'}, content: {type: 'string'}}, required: ['file_path', 'content'], additionalProperties: false}}};
+  const input = {model, tools: [write], messages: [{role: 'user', content: '保存企鹅 SVG'}]};
+  const post = body => fetch(`http://127.0.0.1:${service.address().port}/v1/chat/completions`, {method: 'POST',
+    headers: {Authorization: 'Bearer ' + key, 'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  const text = await (await post(input)).text();
+  assert.match(text, /准备保存/);
+  assert.doesNotMatch(text, /seed:tool_call/);
+  const chunks = text.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+  const delta = chunks.flatMap(chunk => chunk.choices).find(choice => choice.delta.tool_calls);
+  assert.ok(delta);
+  const {index, ...call} = delta.delta.tool_calls[0];
+  assert.equal(index, 0);
+  assert.deepEqual(JSON.parse(call.function.arguments), {file_path: 'penguin.svg', content: '<svg></svg>'});
+  assert.match(text, /"finish_reason":"tool_calls"/);
+
+  turn = 'followup';
+  const continuation = await post({...input, stream: false, messages: [...input.messages,
+    {role: 'assistant', content: null, tool_calls: [call]}, {role: 'tool', tool_call_id: call.id, content: '写入成功'}]});
+  assert.equal((await continuation.json()).choices[0].message.content, '已保存。');
+  assert.match(commands.findLast(item => item.action === 'BatchCreateMessages').body.MessageList[0].Content, /当前工具结果[\s\S]*写入成功/);
+
+  turn = 'native';
+  const native = await (await post({...input, stream: false, tool_choice: {type: 'function', function: {name: 'write'}}})).json();
+  assert.equal(native.choices[0].finish_reason, 'tool_calls');
+  assert.deepEqual(JSON.parse(native.choices[0].message.tool_calls[0].function.arguments), {file_path: 'penguin.svg', content: '<svg></svg>'});
+
+  turn = 'dsml';
+  const deepseek = await (await post({...input, stream: false})).json();
+  assert.equal(deepseek.choices[0].finish_reason, 'tool_calls');
+  assert.deepEqual(JSON.parse(deepseek.choices[0].message.tool_calls[0].function.arguments), {file_path: 'penguin.svg', content: '<svg></svg>'});
+
+  turn = 'invalid';
+  assert.equal((await post({...input, stream: false})).status, 502);
+  const bash = {type: 'function', function: {name: 'bash', parameters: {type: 'object',
+    properties: {command: {type: 'string'}}, required: ['command']}}};
+  turn = 'pwd';
+  const pwd = await (await post({...input, tools: [bash], stream: false, tool_choice: 'required'})).json();
+  assert.deepEqual(JSON.parse(pwd.choices[0].message.tool_calls[0].function.arguments), {command: 'pwd'});
+  turn = 'shell';
+  assert.equal((await post({...input, tools: [bash], stream: false})).status, 502);
 });
 
 test('上游突然中断不会被报告成完整回复', async () => {

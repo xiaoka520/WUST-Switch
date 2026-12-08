@@ -18,6 +18,20 @@ function fields(value, allowed, where) {
   if (unsupported.length) throw new HttpError(400, `${where} 不支持 ${unsupported.join(', ')}`);
 }
 
+function offeredTools(tools) {
+  requireInput(Array.isArray(tools) && tools.length <= 128, 'tools 必须是不超过 128 项的数组');
+  const definitions = new Map();
+  for (const tool of tools) {
+    const fn = tool?.function;
+    requireInput(tool?.type === 'function' && typeof fn?.name === 'string' && /^[a-z0-9_-]{1,64}$/i.test(fn.name) &&
+      (fn.description === undefined || typeof fn.description === 'string') &&
+      (fn.parameters === undefined || object(fn.parameters)) && !definitions.has(fn.name), '工具必须有唯一的函数名及有效的参数定义');
+    definitions.set(fn.name, {name: fn.name, description: fn.description,
+      parameters: fn.parameters ?? {type: 'object', additionalProperties: false}});
+  }
+  return definitions;
+}
+
 function textContent(value, format) {
   if (typeof value === 'string') return value;
   requireInput(Array.isArray(value) && value.length > 0, '消息须包含文本');
@@ -30,12 +44,32 @@ function textContent(value, format) {
 
 function messages(items, format) {
   requireInput(Array.isArray(items) && items.length > 0, '至少需要一条消息');
+  const outstanding = new Set();
   return items.map(item => {
-    const roles = format === 'openai' ? ['user', 'assistant', 'system', 'developer'] :
+    const roles = format === 'openai' ? ['user', 'assistant', 'system', 'developer', 'tool'] :
       format === 'gemini' ? ['user', 'model'] : ['user', 'assistant'];
     const contentKey = format === 'gemini' ? 'parts' : 'content';
-    fields(item, ['role', contentKey], '消息');
+    const extras = format !== 'openai' ? [] : item?.role === 'assistant' ? ['tool_calls', 'reasoning_content'] :
+      item?.role === 'tool' ? ['tool_call_id', 'name'] : [];
+    fields(item, ['role', contentKey, ...extras], '消息');
     requireInput(roles.includes(item.role), '消息角色不受支持');
+    if (format === 'openai' && item.role === 'assistant' && item.tool_calls !== undefined) {
+      requireInput(Array.isArray(item.tool_calls) && item.tool_calls.length <= 16, 'tool_calls 必须是不超过 16 项的数组');
+      const calls = item.tool_calls.map(call => {
+        fields(call, ['id', 'type', 'function'], '工具调用');
+        fields(call.function, ['name', 'arguments'], '函数调用');
+        requireInput(call.type === 'function' && typeof call.id === 'string' && /^[\w-]{1,128}$/.test(call.id) &&
+          typeof call.function.name === 'string' && /^[\w-]{1,64}$/.test(call.function.name) &&
+          typeof call.function.arguments === 'string' && !outstanding.has(call.id), '工具调用格式无效');
+        outstanding.add(call.id);
+        return call;
+      });
+      if (calls.length) return {role: 'assistant', content: item.content == null ? '' : textContent(item.content, format), tool_calls: calls};
+    }
+    if (item.role === 'tool') {
+      requireInput(outstanding.delete(item.tool_call_id), '工具结果缺少对应的调用');
+      return {role: 'tool', tool_call_id: item.tool_call_id, content: textContent(item.content, format)};
+    }
     const role = { model: 'assistant', developer: 'system' }[item.role] ?? item.role;
     return { role, content: textContent(item[contentKey], format) };
   });
@@ -43,7 +77,7 @@ function messages(items, format) {
 
 export function normalize(format, body, routeModel, routeStream) {
   const common = ['model', 'messages', 'stream', 'max_tokens', 'temperature', 'top_p'];
-  let model, history, stream, maxTokens, temperature, topP, stop, includeUsage, reasoningEffort;
+  let model, history, stream, maxTokens, temperature, topP, stop, includeUsage, reasoningEffort, tools, toolChoice, parallelTools;
   if (format === 'gemini') {
     fields(body, ['contents', 'systemInstruction', 'system_instruction', 'generationConfig', 'generation_config'], '请求');
     const config = body.generationConfig ?? body.generation_config ?? {};
@@ -60,7 +94,7 @@ export function normalize(format, body, routeModel, routeStream) {
     ({maxOutputTokens: maxTokens, temperature, topP, stopSequences: stop} = config);
   } else {
     const extras = format === 'openai' ? ['max_completion_tokens', 'stop', 'stream_options', 'n', 'store', 'tools',
-      'tool_choice', 'reasoning_effort'] : ['system', 'stop_sequences'];
+      'tool_choice', 'parallel_tool_calls', 'reasoning_effort'] : ['system', 'stop_sequences'];
     fields(body, [...common, ...extras], '请求');
     ({model, stream = true, temperature, top_p: topP} = body);
     history = messages(body.messages, format);
@@ -72,8 +106,13 @@ export function normalize(format, body, routeModel, routeStream) {
     } else {
       requireInput(body.n === undefined || body.n === 1, '仅支持一个候选结果');
       requireInput(body.store == null || body.store === false, '网关不支持 OpenAI store=true');
-      requireInput(body.tools == null || Array.isArray(body.tools), 'tools 必须是数组');
-      requireInput(body.tool_choice == null || ['auto', 'none'].includes(body.tool_choice), 'HiAgent 文本接口不支持强制工具调用');
+      tools = offeredTools(body.tools ?? []);
+      toolChoice = body.tool_choice ?? 'auto';
+      const namedTool = toolChoice?.type === 'function' && tools.has(toolChoice.function?.name);
+      requireInput(['auto', 'none'].includes(toolChoice) || (toolChoice === 'required' && tools.size) || namedTool,
+        'tool_choice 必须是 auto、none、required 或已声明的函数');
+      parallelTools = body.parallel_tool_calls ?? true;
+      requireInput(typeof parallelTools === 'boolean', 'parallel_tool_calls 必须是布尔值');
       reasoningEffort = body.reasoning_effort ?? undefined;
       requireInput(reasoningEffort === undefined || (typeof reasoningEffort === 'string' && /^[a-z][a-z0-9_-]{0,23}$/.test(reasoningEffort)),
         'reasoning_effort 必须是有效的思考等级');
@@ -91,7 +130,7 @@ export function normalize(format, body, routeModel, routeStream) {
   requireInput(topP === undefined || (Number.isFinite(topP) && topP >= 0 && topP <= 1), 'top_p 必须在 0 至 1 之间');
   if (typeof stop === 'string' && format === 'openai') stop = [stop];
   requireInput(stop === undefined || (Array.isArray(stop) && stop.length <= 32 && stop.every(s => typeof s === 'string' && s.length && s.length <= 4096)), '停止序列须为不超过 32 项的字符串数组，每项限 1 至 4096 个字符');
-  return { model, history, stream, maxTokens, temperature, topP, stop, includeUsage, reasoningEffort };
+  return { model, history, stream, maxTokens, temperature, topP, stop, includeUsage, reasoningEffort, tools, toolChoice, parallelTools };
 }
 
 const reasons = {
@@ -124,11 +163,12 @@ export function output(format, model) {
   const event = (type, data = {}) => ({ name: type, data: { type, ...data } });
 
   return {
-    result(text, finish, usage, stopSequence) {
+    result(text, finish, usage, stopSequence, toolCalls) {
       if (anthropic) return message([block(text)], reason(finish, 1), usage, stopSequence);
       if (gemini) return {...candidate(text, reason(finish, 2)), usageMetadata: usageGemini(usage), modelVersion: model};
-      return {...openai, object: 'chat.completion', choices: [{index: 0, message: {role: 'assistant', content: text},
-        finish_reason: reason(finish, 0)}], usage: usageOpenAI(usage)};
+      const reply = toolCalls ? {content: text || null, tool_calls: toolCalls} : {content: text};
+      return {...openai, object: 'chat.completion', choices: [{index: 0, message: {role: 'assistant', ...reply},
+        finish_reason: finish === 'tool_calls' ? finish : reason(finish, 0)}], usage: usageOpenAI(usage)};
     },
     start(usage) {
       if (anthropic) return [event('message_start', {message: message([], null, {input: usage?.input ?? 0, output: 0})}),
@@ -140,12 +180,15 @@ export function output(format, model) {
       if (anthropic) return event('content_block_delta', {index: 0, delta: {type: 'text_delta', text}});
       return {data: gemini ? candidate(text) : delta({content: text})};
     },
+    toolCalls(calls) {
+      return {data: delta({tool_calls: calls.map((call, index) => ({index, ...call}))})};
+    },
     end(finish, usage, includeUsage, stopSequence) {
       if (anthropic) return [event('content_block_stop', {index: 0}), event('message_delta', {
         delta: {stop_reason: reason(finish, 1), stop_sequence: stopSequence ?? null}, usage: {input_tokens: usage?.input, output_tokens: usage?.output ?? 0}
       }), event('message_stop')];
       if (gemini) return [{data: {...candidate(undefined, reason(finish, 2)), usageMetadata: usageGemini(usage)}}];
-      return [{data: delta({}, reason(finish, 0))},
+      return [{data: delta({}, finish === 'tool_calls' ? finish : reason(finish, 0))},
         ...(includeUsage && usage ? [{data: {...chunk([]), usage: usageOpenAI(usage)}}] : []), {data: '[DONE]'}];
     }
   };

@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { HttpError } from './protocol.js';
+import { toolInstruction } from './tool-calls.js';
 
 const abort = signal => signal?.throwIfAborted();
 
@@ -96,11 +97,16 @@ export class HiAgent {
     if (!model) throw new HttpError(404, '此模型不在 HiAgent 文本模型列表中');
     if (model.output && input.maxTokens > model.output) throw new HttpError(400, '请求的最大输出超过模型登记上限');
     const last = input.history.at(-1);
-    if (last.role !== 'user' || !last.content.trim()) throw new HttpError(400, '最后一条消息必须是非空用户文本');
+    if ((last.role !== 'user' || !last.content.trim()) && last.role !== 'tool') {
+      throw new HttpError(400, '最后一条消息必须是非空用户文本或工具结果');
+    }
     const systems = input.history.filter(item => item.role === 'system').map(item => item.content);
+    const instructions = input.tools?.size && toolInstruction(input.tools, input.toolChoice, input.parallelTools);
+    if (instructions) systems.push(instructions);
     const conversation = input.history.filter(item => item.role !== 'system');
+    const current = last.role === 'tool' ? '当前工具结果（JSON）：\n' + JSON.stringify(last) : '当前用户消息：\n' + last.content;
     const content = conversation.length === 1 ? last.content :
-      '先前会话记录（JSON，按时间顺序）：\n' + JSON.stringify(conversation.slice(0, -1)) + '\n\n当前用户消息：\n' + last.content;
+      '先前会话记录（JSON，按时间顺序）：\n' + JSON.stringify(conversation.slice(0, -1)) + '\n\n' + current;
 
     const WorkspaceID = await this.session.workspace();
     abort(signal);
@@ -152,6 +158,7 @@ export class HiAgent {
       if (event.event === 'error' || frame.error || frame.Error) throw new HttpError(502, 'HiAgent 推理返回错误');
       const choice = frame.choices?.[0];
       if (typeof choice?.delta?.content === 'string' && choice.delta.content) yield {text: choice.delta.content};
+      if (Array.isArray(choice?.delta?.tool_calls)) yield {toolDelta: choice.delta.tool_calls};
       if (choice?.finish_reason) finish = choice.finish_reason;
       usage = usageOf(frame.usage) ?? usage;
     }

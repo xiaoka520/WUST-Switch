@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { errorBody, HttpError, modelList, normalize, output } from './protocol.js';
+import { toolEvents } from './tool-calls.js';
 
 const pages = new Map([
   ['/', ['index.html', 'text/html']],
@@ -71,7 +72,7 @@ async function* withStops(events, stops) {
     }
     if (event.finish) {
       if (pending) yield {text: pending};
-      yield stopSequence ? {...event, finish: 'stop_sequence', stopSequence} : event;
+      yield stopSequence ? {finish: 'stop_sequence', stopSequence, usage: event.usage} : event;
     }
   }
 }
@@ -207,7 +208,7 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
         const input = normalize(format, await readBody(request), routeModel, routeStream);
         const result = output(format, input.model);
         const source = await agent.generate(input, signal);
-        const iterator = withStops(source, input.stop)[Symbol.asyncIterator]();
+        const iterator = withStops(toolEvents(source, input), input.stop)[Symbol.asyncIterator]();
         try {
           let next = await iterator.next();
           if (next.done) throw new HttpError(502, '模型未返回数据');
@@ -223,7 +224,8 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
               else combined += event.text;
             }
             if (event.finish) {
-              if (!input.stream) return json(response, 200, result.result(combined, event.finish, event.usage, event.stopSequence));
+              if (!input.stream) return json(response, 200, result.result(combined, event.finish, event.usage, event.stopSequence, event.toolCalls));
+              if (event.toolCalls) await writeFrame(response, result.toolCalls(event.toolCalls), signal);
               for (const frame of result.end(event.finish, event.usage, input.includeUsage, event.stopSequence)) {
                 await writeFrame(response, frame, signal);
               }
