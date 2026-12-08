@@ -22,7 +22,7 @@ export function trustedURL(value, base) {
 
 const tracePaths = new Set(['/authserver/login', '/authserver/reAuthCheck/reAuthLoginView.do',
   '/authserver/checkNeedCaptcha.htl', '/authserver/common/openSliderCaptcha.htl', '/authserver/common/verifySliderCaptcha.htl',
-  '/passport/v1/auth/cas', '/passport/v1/auth/accessCheck', '/passport/v1/public/casLogin',
+  '/passport/v1/auth/cas', '/passport/v1/auth/authCheck', '/passport/v1/auth/accessCheck', '/passport/v1/public/casLogin',
   '/passport/v1/public/authConfig', '/controller/v1/public/verify', '/portal/shortcut.html',
   '/product/maas/model-market', '/api/aigw']);
 const traceParameters = ['service', 'ticket', 't', 'appUrl', 'source', 'dest', 'nextService', 'type', 'err_info'];
@@ -185,6 +185,7 @@ export function encryptCAS(value, salt) {
 
 const trustVerifyPath = '/controller/v1/public/verify';
 const shortcutPath = '/portal/shortcut.html';
+const trustBrowserQuery = '?clientType=SDPBrowserClient&platform=Mac&lang=zh-CN';
 
 /** Recover the aTrust resource URL the portal remembers while CAS is in progress. */
 export function trustContinuation(page) {
@@ -204,7 +205,7 @@ export function trustContinuation(page) {
 
 async function trustPortalConfig(jar, page, signal) {
   const response = await fetchSchool(jar,
-    trust + '/passport/v1/public/authConfig?clientType=SDPBrowserClient&platform=Mac&lang=zh-CN&needTicket=1',
+    trust + '/passport/v1/public/authConfig' + trustBrowserQuery + '&needTicket=1',
     {headers: ajax(page), signal});
   if (!response.ok) {
     await response.body?.cancel();
@@ -234,17 +235,38 @@ async function completeTrustAccessCheck(jar, page, signal) {
   }
 }
 
+async function completeTrustChecks(jar, page, signal) {
+  let nextService = page.searchParams.get('nextService');
+  if (nextService === 'auth/authCheck') {
+    const response = await fetchSchool(jar, trust + '/passport/v1/auth/authCheck' + trustBrowserQuery,
+      {headers: ajax(page), signal});
+    const result = await readJSON(response).catch(() => null);
+    if (process.env.WS_AUTH_TRACE === '1') {
+      const code = String(result?.code);
+      console.info('[school-auth] ' + JSON.stringify({event: 'atrust-auth-check',
+        code: /^\d{1,8}$/.test(code) ? code : undefined}));
+    }
+    if (!response.ok || String(result?.code) !== '0') {
+      throw new HttpError(503, '学校登录已通过，但 aTrust 会话校验未通过');
+    }
+    nextService = result.data?.nextService ?? result.nextService;
+  }
+  if (nextService === 'auth/accessCheck') {
+    await completeTrustAccessCheck(jar, page, signal);
+  } else if (nextService) {
+    throw new HttpError(503, '学校登录已通过，aTrust 仍要求额外验证');
+  }
+}
+
 export async function openHiAgent(jar, {continuation, referer, signal} = {}) {
   let pageChecked = false;
   if (referer) {
     const callback = trustedURL(referer);
     if (callback.origin === trust && callback.pathname === shortcutPath) {
       const nextService = callback.searchParams.get('nextService');
-      if (nextService === 'auth/accessCheck') {
-        await completeTrustAccessCheck(jar, callback, signal);
+      if (nextService) {
+        await completeTrustChecks(jar, callback, signal);
         pageChecked = true;
-      } else if (nextService) {
-        throw new HttpError(503, 'CAS 已返回，但 aTrust 还要求额外验证');
       } else if (callback.searchParams.has('err_info')) {
         throw new HttpError(503, 'aTrust 拒绝了学校 CAS 回调，请检查学校门户认证');
       }
@@ -265,8 +287,8 @@ export async function openHiAgent(jar, {continuation, referer, signal} = {}) {
   if (page.origin === trust && page.pathname === shortcutPath) {
     const nextService = page.searchParams.get('nextService');
     await response.body?.cancel();
-    if (!pageChecked && nextService === 'auth/accessCheck') {
-      await completeTrustAccessCheck(jar, page, signal);
+    if (!pageChecked && nextService) {
+      await completeTrustChecks(jar, page, signal);
     } else if (nextService) {
       throw new HttpError(503, 'aTrust 要求继续验证，当前尚未授权访问 HiAgent');
     } else {
