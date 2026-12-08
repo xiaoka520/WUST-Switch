@@ -208,7 +208,9 @@ test('网关将 Seed、DSML 和原生工具流转成 OpenAI 调用，并用执�
   const pwd = await (await post({...input, tools: [bash], stream: false, tool_choice: 'required'})).json();
   assert.deepEqual(JSON.parse(pwd.choices[0].message.tool_calls[0].function.arguments), {command: 'pwd'});
   turn = 'shell';
-  assert.equal((await post({...input, tools: [bash], stream: false})).status, 502);
+  const command = await (await post({...input, tools: [bash], stream: false})).json();
+  assert.deepEqual(JSON.parse(command.choices[0].message.tool_calls[0].function.arguments), {command: 'echo test'});
+  assert.equal((await post({...input, stream: false})).status, 502);
 });
 
 test('上游突然中断不会被报告成完整回复', async () => {
