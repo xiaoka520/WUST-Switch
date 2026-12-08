@@ -171,6 +171,12 @@ test('网关将 Seed、DSML 和原生工具流转成 OpenAI 调用，并用执�
         yield frame({content: '<wust_tool_call_c'});
         yield frame({content: 'alls>[{"name":"ask_user_question","arguments":{"questions":[{"id":"topic",' +
           '"question":"请选择文章主题","options":[{"label":"科技与人工智能"},{"label":"生活与成长"}]}]}}]</wust_tool_call_calls>'});
+      } else if (turn === 'separate-blocks') {
+        yield frame({content: '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="write">' +
+          '<｜｜DSML｜｜ parameter name="file_path" string="true">one.svg</｜｜DSML｜｜ parameter>' +
+          '<｜｜DSML｜｜ parameter name="content" string="true"><svg/></｜｜DSML｜｜ parameter>' +
+          '</｜｜DSML｜｜ invoke></｜｜DSML｜｜calls>\n' +
+          '<wust_tool_calls>[{"name":"write","arguments":{"file_path":"two.svg","content":"<svg/>"}}]</wust_tool_calls>'});
       } else yield frame({content: '已保存。'});
       yield 'data: [DONE]\n\n';
     })();
@@ -235,6 +241,10 @@ test('网关将 Seed、DSML 和原生工具流转成 OpenAI 调用，并用执�
   turn = 'question-alias';
   const alias = await (await post({...input, tools: [question], stream: false})).json();
   assert.equal(alias.choices[0].message.tool_calls[0].function.name, 'ask_user_question');
+  turn = 'separate-blocks';
+  const multiple = await (await post({...input, stream: false})).json();
+  assert.deepEqual(multiple.choices[0].message.tool_calls.map(item => JSON.parse(item.function.arguments).file_path), ['one.svg', 'two.svg']);
+  assert.equal((await post({...input, stream: false, parallel_tool_calls: false})).status, 502);
 });
 
 test('上游突然中断不会被报告成完整回复', async () => {
@@ -249,4 +259,17 @@ test('上游突然中断不会被报告成完整回复', async () => {
   const events = await new HiAgent(browser).generate({model, history: [{role: 'user', content: 'ping'}]});
   assert.deepEqual(await events.next(), {done: false, value: {text: 'partial'}});
   await assert.rejects(events.next(), /流提前结束/);
+});
+
+test('上游 SSE 超时报告 HiAgent 推理超时', async () => {
+  const browser = browserFixture();
+  const request = browser.request.bind(browser);
+  browser.request = async (...args) => {
+    if (args[0].includes('Action=Chat&')) return (async function* () {
+      throw new DOMException('expired', 'TimeoutError');
+    })();
+    return request(...args);
+  };
+  const events = await new HiAgent(browser).generate({model, history: [{role: 'user', content: 'ping'}]});
+  await assert.rejects(events.next(), {status: 504, message: 'HiAgent 推理超过等待时间'});
 });

@@ -149,18 +149,27 @@ export class HiAgent {
     const stream = await this.#rpc('Chat', payload, signal, true);
     let usage;
     let finish = 'stop';
-    for await (const event of sse(stream)) {
-      if (event.data === '[DONE]') {
-        yield {finish, usage};
-        return;
+    try {
+      for await (const event of sse(stream)) {
+        if (event.data === '[DONE]') {
+          yield {finish, usage};
+          return;
+        }
+        const frame = parse(event.data);
+        if (event.event === 'error' || frame.error || frame.Error) throw new HttpError(502, 'HiAgent 推理返回错误');
+        const choice = frame.choices?.[0];
+        if (typeof choice?.delta?.content === 'string' && choice.delta.content) yield {text: choice.delta.content};
+        if (Array.isArray(choice?.delta?.tool_calls)) yield {toolDelta: choice.delta.tool_calls};
+        if (choice?.finish_reason) finish = choice.finish_reason;
+        usage = usageOf(frame.usage) ?? usage;
       }
-      const frame = parse(event.data);
-      if (event.event === 'error' || frame.error || frame.Error) throw new HttpError(502, 'HiAgent 推理返回错误');
-      const choice = frame.choices?.[0];
-      if (typeof choice?.delta?.content === 'string' && choice.delta.content) yield {text: choice.delta.content};
-      if (Array.isArray(choice?.delta?.tool_calls)) yield {toolDelta: choice.delta.tool_calls};
-      if (choice?.finish_reason) finish = choice.finish_reason;
-      usage = usageOf(frame.usage) ?? usage;
+    } catch (error) {
+      abort(signal);
+      if (error?.name === 'TimeoutError') throw new HttpError(504, 'HiAgent 推理超过等待时间');
+      if (error?.name === 'AbortError' || error?.cause?.code === 'UND_ERR_SOCKET') {
+        throw new HttpError(502, 'HiAgent 推理连接提前断开');
+      }
+      throw error;
     }
     abort(signal);
     throw new HttpError(502, 'HiAgent 流提前结束');

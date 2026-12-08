@@ -242,6 +242,12 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
     } catch (error) {
       if (signal.aborted || response.destroyed) return;
       const status = error instanceof HttpError ? error.status : 502;
+      if (process.env.WS_API_TRACE === '1' && !(error instanceof HttpError)) {
+        const frames = String(error?.stack ?? '').split('\n').slice(1).flatMap(line => line.match(/\/src\/[a-z-]+\.js:\d+:\d+/g) ?? []);
+        const cause = error?.cause?.code;
+        console.info('[gateway] ' + JSON.stringify({event: 'request_failed', type: error?.name,
+          cause: typeof cause === 'string' && /^[A-Z_]{2,40}$/.test(cause) ? cause : undefined, frames: frames.slice(0, 4)}));
+      }
       formatError(response, format, status, error instanceof HttpError ? error.message : '模型网关暂不可用');
     }
   });

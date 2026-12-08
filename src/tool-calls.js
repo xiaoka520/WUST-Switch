@@ -89,30 +89,58 @@ function singularCalls(markup) {
   return calls;
 }
 
+function toolBlocks(markup) {
+  const calls = [];
+  let pending = markup.trim();
+  while (pending) {
+    const marker = markers.find(candidate => pending.startsWith(candidate));
+    if (!marker) throw new Error('unrecognized tool block');
+    const close = marker === 'seed:tool_call<function' ? '</seed:tool_call>' : '</' + marker.slice(1);
+    const end = marker.startsWith('<' + dsml) ?
+      new RegExp('</' + dsml + '\\s*' + marker.slice(dsml.length + 1, -1).trim() + '\\s*>').exec(pending) :
+      {index: pending.indexOf(close, marker.length), 0: close};
+    if (!end || end.index < 0) throw new Error('incomplete tool block');
+    const next = end.index + end[0].length;
+    const block = pending.slice(0, next);
+    const match = /^<(wust_tool_calls?|wust_tool_call_calls)>\s*([\s\S]*?)\s*<\/\1>$/.exec(block);
+    if (match?.[2].startsWith('[')) calls.push(...JSON.parse(match[2]));
+    else if (match?.[2].startsWith('{')) calls.push(JSON.parse(match[2]));
+    else if (marker === '<wust_tool_call>') calls.push(...singularCalls(block));
+    else calls.push(...taggedCalls(block));
+    if (calls.length > 16) throw new Error('too many tool calls');
+    pending = pending.slice(next).trimStart();
+  }
+  return calls;
+}
+
 function collectCalls(markup, native, input) {
+  let reason = 'syntax';
+  let toolName;
   try {
     if (markup && native.size) throw new Error('mixed tool formats');
     let calls = [...native].sort(([left], [right]) => left - right).map(([, call]) => call);
-    if (markup) {
-      const match = /^<(wust_tool_calls?|wust_tool_call_calls)>\s*([\s\S]*?)\s*<\/\1>\s*$/.exec(markup);
-      if (match?.[2].startsWith('[')) calls = JSON.parse(match[2]);
-      else if (match?.[2].startsWith('{')) calls = [JSON.parse(match[2])];
-      else if (markup.startsWith('<wust_tool_call>')) calls = singularCalls(markup);
-      else calls = taggedCalls(markup);
-    }
+    if (markup) calls = toolBlocks(markup);
+    reason = 'call_count';
     if (!Array.isArray(calls) || calls.length < 1 || calls.length > (input.parallelTools ? 16 : 1)) throw new Error('invalid call count');
     return calls.map(item => {
       const tool = input.tools.get(item?.name);
+      toolName = tool?.name;
+      reason = 'arguments_json';
       const args = typeof item?.arguments === 'string' ? JSON.parse(item.arguments) : item?.arguments;
       const selected = typeof input.toolChoice !== 'object' || input.toolChoice.function.name === item?.name;
-      if (!tool || !selected || !record(args) || !validValue(args, tool.parameters)) {
-        throw new Error('tool not allowed');
-      }
+      reason = !tool ? 'undeclared' : !selected ? 'tool_choice' : 'argument_schema';
+      if (!tool || !selected || !record(args) || !validValue(args, tool.parameters)) throw new Error('tool not allowed');
       return {id: 'call_' + randomUUID().replaceAll('-', ''), type: 'function', function: {
         name: tool.name, arguments: JSON.stringify(args)
       }};
     });
-  } catch { throw new HttpError(502, '模型返回了不受支持的工具调用或无效参数'); }
+  } catch {
+    if (process.env.WS_API_TRACE === '1') {
+      const wrapper = markup && markers.find(marker => markup.startsWith(marker));
+      console.info('[gateway] ' + JSON.stringify({event: 'tool_call_rejected', reason, tool: toolName, wrapper: wrapper || 'native'}));
+    }
+    throw new HttpError(502, '模型返回了不受支持的工具调用或无效参数');
+  }
 }
 
 export async function* toolEvents(events, input) {

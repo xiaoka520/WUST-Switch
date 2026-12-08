@@ -34,6 +34,7 @@ node src/cli.js chat --model DeepSeek-V4.1-Flash '请只回复 OK'
 | `WS_WEB_PORT` / `WS_WEB_BIND_HOST` | Web UI 端口和监听地址，默认 `0.0.0.0:8766` |
 | `WS_API_ORIGIN` | 面板展示的 API 地址，可填 API 的 HTTPS 反代地址，例如 `https://api.example.com` |
 | `WS_AUTH_TRACE=1` | 记录脱敏的学校认证跳转，仅含站点、路径、状态码、固定指令和 Cookie 数量 |
+| `WS_API_TRACE=1` | 记录工具解析失败类别、已声明的工具名和网关异常类型，便于排查调用失败 |
 | `WS_STATE_DIR` | 覆盖状态目录 `.wustswitch/` |
 | `WS_WORKSPACE_ID` | 自动发现失败时指定 HiAgent 工作空间 ID |
 

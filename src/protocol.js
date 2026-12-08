@@ -206,9 +206,9 @@ export function modelList(format, models) {
 }
 
 export function errorBody(format, status, message) {
-  const type = ({400: 'invalid_request', 401: 'authentication', 403: 'permission', 404: 'not_found', 429: 'rate_limit', 502: 'upstream', 503: 'overloaded'})[status] ?? 'api';
-  if (format === 'anthropic') return {type: 'error', error: {type: (status === 502 ? 'api' : type) + '_error', message}};
+  const type = ({400: 'invalid_request', 401: 'authentication', 403: 'permission', 404: 'not_found', 429: 'rate_limit', 502: 'upstream', 503: 'overloaded', 504: 'upstream'})[status] ?? 'api';
+  if (format === 'anthropic') return {type: 'error', error: {type: (type === 'upstream' ? 'api' : type) + '_error', message}};
   if (format === 'gemini') return {error: {code: status, message, status: ({400: 'INVALID_ARGUMENT', 401: 'UNAUTHENTICATED',
-    403: 'PERMISSION_DENIED', 404: 'NOT_FOUND', 429: 'RESOURCE_EXHAUSTED', 502: 'UNAVAILABLE', 503: 'UNAVAILABLE'})[status] ?? 'INTERNAL'}};
+    403: 'PERMISSION_DENIED', 404: 'NOT_FOUND', 429: 'RESOURCE_EXHAUSTED', 502: 'UNAVAILABLE', 503: 'UNAVAILABLE', 504: 'DEADLINE_EXCEEDED'})[status] ?? 'INTERNAL'}};
   return {error: {message, type: type + '_error', code: type}};
 }
