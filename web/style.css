@@ -50,9 +50,8 @@ form { display: grid; gap: 8px; }
 .form-row input, .endpoint code { min-width: 0; flex: 1; }
 .label-row { justify-content: space-between; margin-bottom: 10px; color: var(--faint); font-size: 13px; }
 label { font-size: 13px; color: var(--faint); }
-input, textarea, select, button { font: inherit; font-size: 14px; border-radius: 7px; padding: 9px 10px; min-height: 36px; }
-input, textarea, select { background: #111721; border: 1px solid #374354; color: var(--text); }
-textarea { resize: vertical; }
+input, select, button { font: inherit; font-size: 14px; border-radius: 7px; padding: 9px 10px; min-height: 36px; }
+input, select { background: #111721; border: 1px solid #374354; color: var(--text); }
 button { cursor: pointer; background: var(--accent); color: #23190d; border: 1px solid transparent; font-weight: 640; white-space: nowrap; }
 button.secondary { background: #212936; border-color: #3b4859; color: var(--text); }
 button[aria-pressed="true"] { color: var(--accent); border-color: #a67c4a; background: #33291e; }
@@ -63,12 +62,10 @@ button:not(:disabled):hover { filter: brightness(1.16); }
 .feedback { color: var(--green); font-size: 13px; }
 .feedback:empty { display: none; }
 .feedback[data-error="true"] { color: #ffad9f; }
-code, pre { font-family: ui-monospace, "SF Mono", monospace; font-size: 13px; }
+code { font-family: ui-monospace, "SF Mono", monospace; font-size: 13px; }
 .endpoint { padding: 6px 7px 6px 11px; margin-top: 12px; background: #111721; border: 1px solid var(--border); border-radius: 8px; }
 .endpoint code { overflow-wrap: anywhere; }
 .endpoint-note { font-family: ui-monospace, monospace; font-size: 12px; overflow-wrap: anywhere; }
-.tester button { justify-self: start; }
-pre { white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--border); background: #111721; border-radius: 8px; padding: 12px; }
 @media (max-width: 790px) { .layout { grid-template-columns: 1fr; } .column { display: contents; } .connection { grid-row: 1; } }
 @media (max-width: 590px) {
   .hero { flex-direction: column; align-items: start; padding: 24px; }
@@ -79,7 +76,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--bo
 
 [hidden] { display: none !important; }
 .actions { flex-wrap: wrap; }
-.key-output, #enrollment-fields, #registration-verification { display: grid; gap: 8px; margin-top: 10px; }
+.key-output, #registration-verification { display: grid; gap: 8px; margin-top: 10px; }
 
 #slider-picture, #slider-track { width: min(280px, 100%); border-radius: 7px; }
 #slider-picture { background: #111721; }

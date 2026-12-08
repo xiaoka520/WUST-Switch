@@ -26,8 +26,7 @@ test('同一管理会话先登录再签发网关密钥', async t => {
     async issue() { issued ??= 'ws_fixture'; return issued; }
   };
   const agent = {
-    async models() { return [{id: 'fixture', name: '模拟模型'}]; },
-    async *generate() { yield {text: '试用结果'}; yield {finish: 'stop'}; }
+    async models() { return [{id: 'fixture', name: '模拟模型'}]; }
   };
   const service = gateway({agent, schoolSession, keys, adminToken: 'local-admin', listener: 'web', label: 'WS ABC234'});
   t.after(() => { service.closeAllConnections(); service.close(); });
@@ -61,11 +60,7 @@ test('同一管理会话先登录再签发网关密钥', async t => {
   assert.equal((await (await post('/admin/login/password')).json()).state, 'ready');
   assert.equal((await (await post('/admin/key')).json()).key, 'ws_fixture');
   assert.equal((await (await post('/admin/key')).json()).key, 'ws_fixture');
-  const trial = await fetch(host + '/admin/test/v1/chat/completions', {method: 'POST',
-    headers: {cookie, 'Content-Type': 'application/json'},
-    body: JSON.stringify({model: 'fixture', messages: [{role: 'user', content: '试用'}]})});
-  assert.match(trial.headers.get('content-type'), /^text\/event-stream/);
-  assert.match(await trial.text(), /试用结果[\s\S]*data: \[DONE\]/);
+  assert.equal((await post('/admin/test/v1/chat/completions')).status, 404);
   assert.equal((await fetch(host + '/admin/status', {headers: {Authorization: 'Bearer ws_fixture'}})).status, 401);
 });
 

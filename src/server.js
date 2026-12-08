@@ -126,13 +126,11 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
     response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
     try {
       const url = safeURL(request);
-      const isAdmin = url.pathname.startsWith('/admin/');
-      const isTest = listener === 'web' && url.pathname.startsWith('/admin/test/');
-      const path = isTest ? url.pathname.slice('/admin/test'.length) : url.pathname;
+      const path = url.pathname;
+      const isAdmin = path.startsWith('/admin/');
       const method = request.method;
       format = formatFor(path, request.headers);
       const isPage = pages.has(path);
-      if (isTest && !/^\/(?:v1|v1beta)\//.test(path)) throw new HttpError(404, '无效的试用端点');
       if ((listener === 'api' && (isAdmin || isPage)) ||
           (listener === 'web' && !isAdmin && !isPage)) {
         throw new HttpError(404, '此端口未提供该端点');
@@ -195,7 +193,7 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
       if (method === 'GET' && path === '/admin/models') {
         return json(response, 200, {models: await agent.models({signal})});
       }
-      if (!isTest && method === 'GET' && ['/v1/models', '/openai/v1/models', '/anthropic/v1/models', '/v1beta/models'].includes(path)) {
+      if (method === 'GET' && ['/v1/models', '/openai/v1/models', '/anthropic/v1/models', '/v1beta/models'].includes(path)) {
         return json(response, 200, modelList(format, await agent.models({signal})));
       }
 
@@ -206,7 +204,6 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
         try { routeModel = match ? decodeURIComponent(match[1]) : undefined; }
         catch { throw new HttpError(400, '模型标识格式无效'); }
         const routeStream = match?.[2] === 'streamGenerateContent';
-        if (isTest && !expected) throw new HttpError(403, '请先生成网关 API 密钥');
         const input = normalize(format, await readBody(request), routeModel, routeStream);
         const result = output(format, input.model);
         const source = await agent.generate(input, signal);

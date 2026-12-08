@@ -139,8 +139,11 @@ export class SchoolSession {
       return {jar, url, continuation, html: await landing.text()};
     }
     const verifiedLanding = landing.ok && url.origin === hiagent ? url : undefined;
+    const returnedFromCAS = landing.ok && url.origin === trust && url.pathname === '/portal/shortcut.html' &&
+      ['nextService', 'data', 'err_info'].some(field => url.searchParams.has(field));
+    const handoff = returnedFromCAS ? {referer: url, expires: Date.now() + 120_000} : undefined;
     await landing.body?.cancel();
-    return {jar, url, continuation, verifiedLanding};
+    return {jar, url, continuation, verifiedLanding, handoff};
   }
 
   async #mfa(pending, html, url) {
@@ -235,6 +238,7 @@ export class SchoolSession {
       // Try a separate jar so a failed sign-in cannot replace a working session.
       this.#pending = undefined;
       const pending = await this.#cas(newJar());
+      if (pending.verifiedLanding || pending.handoff) return this.#activate(pending);
       if (pending.url.origin !== school || pending.url.pathname !== loginPath) {
         throw new HttpError(502, '学校未返回统一认证表单');
       }
@@ -396,7 +400,7 @@ export class SchoolSession {
     this.#renewal = (async () => {
       try {
         const pending = await this.#cas(newJar(this.jar.serializeSync()));
-        if (pending.url.origin === hiagent) return (await this.#activate(pending)).state === 'ready';
+        if (pending.verifiedLanding || pending.handoff) return (await this.#activate(pending)).state === 'ready';
         if (this.#hasPasskey) return (await this.#loginWithPasskey(pending, false)).state === 'ready';
       } catch {}
       if (this.status !== 'handoff') this.status = this.#hasPasskey ? 'passkey' : 'stopped';
@@ -521,7 +525,7 @@ export class SchoolSession {
     return this.#exclusive(async () => {
       if (!this.#hasPasskey) throw new HttpError(400, '请先用学校账号登录并登记通行密钥');
       const pending = await this.#cas(newJar(this.jar.serializeSync()));
-      if (pending.url.origin === hiagent) return this.#activate(pending);
+      if (pending.verifiedLanding || pending.handoff) return this.#activate(pending);
       return this.#loginWithPasskey(pending, true);
     });
   }

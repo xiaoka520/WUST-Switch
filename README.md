@@ -52,7 +52,7 @@ docker compose exec -T wustswitch node src/cli.js key
 docker compose exec -T wustswitch node src/cli.js models
 ```
 
-Compose 默认将 Web UI 发布到 `0.0.0.0:8766`，模型 API 发布到 `127.0.0.1:8765`。可用 `WS_WEB_HOST_PORT` 和 `WS_API_HOST_PORT` 分别覆盖宿主端口。若需要远程客户端直连 API，在 `.env` 设置 `WS_API_PUBLISH_HOST=0.0.0.0`，或为 API 配置 HTTPS 反向代理并设置 `WS_API_ORIGIN`。面板内「快速试用」通过管理会话执行，API 仅监听回环时仍可用。
+Compose 默认将 Web UI 发布到 `0.0.0.0:8766`，模型 API 发布到 `127.0.0.1:8765`。可用 `WS_WEB_HOST_PORT` 和 `WS_API_HOST_PORT` 分别覆盖宿主端口。若需要远程客户端直连 API，在 `.env` 设置 `WS_API_PUBLISH_HOST=0.0.0.0`，或为 API 配置 HTTPS 反向代理并设置 `WS_API_ORIGIN`。
 
 Web UI 经过公网访问时，请通过保留原始 Host 的 HTTPS 反向代理打开，学校账密与管理令牌均经该面板提交。命名卷 `wustswitch-data` 保存学校会话、通行密钥、面板管理令牌和模型 API 密钥。已有学校会话和模型 API 密钥可继续使用。
 
@@ -66,7 +66,7 @@ Web UI 经过公网访问时，请通过保留原始 Host 的 HTTPS 反向代理
 | Anthropic | `POST /v1/messages` | `GET /v1/models`，附 `anthropic-version` | `x-api-key` |
 | Gemini | `POST /v1beta/models/{model}:generateContent` 或 `streamGenerateContent?alt=sse` | `GET /v1beta/models` | `x-goog-api-key` |
 
-OpenAI 和 Anthropic 默认返回 SSE，显式传 `"stream": false` 时返回完整 JSON。Gemini 由 `generateContent` 和 `streamGenerateContent` 路径选择响应方式。Web UI 快速试用和 CLI `chat` 默认流式输出，CLI 可用 `--no-stream` 一次性输出。OpenAI 可在 `stream_options` 请求流结束用量。Anthropic 流开始时上游尚未提供输入用量，最终的 `message_delta` 会补上上游返回的 token 统计。Anthropic 还可用明确区分协议的 `/anthropic/v1/models` 和 `/anthropic/v1/messages`。
+OpenAI 和 Anthropic 默认返回 SSE，显式传 `"stream": false` 时返回完整 JSON。Gemini 由 `generateContent` 和 `streamGenerateContent` 路径选择响应方式。CLI `chat` 默认流式输出，可用 `--no-stream` 一次性输出。OpenAI 可在 `stream_options` 请求流结束用量。Anthropic 流开始时上游尚未提供输入用量，最终的 `message_delta` 会补上上游返回的 token 统计。Anthropic 还可用明确区分协议的 `/anthropic/v1/models` 和 `/anthropic/v1/messages`。
 
 当前兼容范围为文本、系统提示、常规采样参数、输出长度与停止序列。停止序列由网关在输出端截断，上游用量仍按真实推理统计。工具调用、多模态与 OpenAI Responses 不在当前实现中。HiAgent 模型体验的单次调用以一条用户消息启动。网关创建独立会话，并在有历史消息时将先前用户和助手消息按顺序编码为文本。由代理创建的会话会显示在 HiAgent 的体验记录中。
 

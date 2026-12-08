@@ -4,11 +4,7 @@ get('address').textContent = base;
 let apiBase;
 let mode;
 let ready = false;
-let key = '';
-let checkedKey = false;
 let loading = false;
-let active = 'openai';
-let catalog = [];
 let sliderDrag;
 
 const formats = {
@@ -20,14 +16,13 @@ const schoolStates = {stopped: '等待学校登录', ready: '会话可用', rest
   handoff: '等待 HiAgent 会话', slider: '等待手动滑块验证', password: '等待学校账密', verification: '等待二次验证', passkey: '需要通行密钥登录'};
 
 function choose(format) {
-  active = format;
   const spec = formats[format];
   get('endpoint').textContent = apiBase ? apiBase + spec.base : '正在读取 API 地址';
   get('method').textContent = spec.method + ' · ' + spec.header;
   for (const tab of document.querySelectorAll('[data-format]')) tab.setAttribute('aria-pressed', String(tab.dataset.format === active));
 }
 for (const tab of document.querySelectorAll('[data-format]')) tab.addEventListener('click', () => choose(tab.dataset.format));
-choose(active);
+choose('openai');
 
 function feedback(message = '', error = false) {
   get('feedback').textContent = message;
@@ -43,7 +38,6 @@ function toggle() {
   get('passkey-login').disabled = loading;
   get('submit-password').disabled = loading;
   get('slider-submit').disabled = loading || !sliderDrag;
-  get('send').disabled = loading || !ready || !catalog.length || !key;
 }
 
 function setStatus(result) {
@@ -60,8 +54,7 @@ function setStatus(result) {
   get('passkey').textContent = result.passkeyNeedsRegistration ? '重新登记通行密钥' : '登记通行密钥';
   get('credential').hidden = !result.passkeyLabel;
   get('passkey-name').textContent = result.passkeyLabel ?? '';
-  checkedKey = result.apiKeyCreated;
-  get('generate-key').textContent = checkedKey ? '显示网关 API 密钥' : '生成网关 API 密钥';
+  get('generate-key').textContent = result.apiKeyCreated ? '显示网关 API 密钥' : '生成网关 API 密钥';
   if (result.slider) showSlider(result.slider);
   else if (result.verification && !ready) showMFA(result.verification);
   toggle();
@@ -79,24 +72,15 @@ async function call(path, body) {
 
 const number = new Intl.NumberFormat('zh-CN');
 function renderModels(list) {
-  catalog = list;
   get('catalog-info').textContent = list.length ? list.length + ' 个文本模型 · 单位为 token' : '未找到可用文本模型';
   const rows = get('models');
-  const select = get('test-model');
-  const current = select.value;
   rows.replaceChildren();
-  select.replaceChildren();
   for (const model of list) {
     const row = rows.insertRow();
     for (const value of [model.name, model.context, model.output]) {
       row.insertCell().textContent = value == null ? '—' : typeof value === 'number' ? number.format(value) : value;
     }
-    select.append(new Option(model.name, model.id));
   }
-  if (list.some(model => model.id === current)) select.value = current;
-  if (!list.length) select.append(new Option('请选择模型', ''));
-  select.disabled = !list.length;
-  toggle();
 }
 
 async function run(action) {
@@ -295,8 +279,7 @@ get('passkey-form').addEventListener('submit', event => {
 });
 
 get('generate-key').addEventListener('click', () => run(async () => {
-  key = (await call('/admin/key', {})).key;
-  get('key').value = key;
+  get('key').value = (await call('/admin/key', {})).key;
   get('key-output').hidden = false;
   get('generate-key').textContent = '显示网关 API 密钥';
   feedback('网关 API 密钥可用于三种协议。');
@@ -318,71 +301,8 @@ get('show-key').addEventListener('click', () => {
   field.type = field.type === 'password' ? 'text' : 'password';
   get('show-key').textContent = field.type === 'text' ? '隐藏' : '显示';
 });
-get('copy-key').addEventListener('click', () => copy(key, get('copy-key'), '复制密钥'));
+get('copy-key').addEventListener('click', () => copy(get('key').value, get('copy-key'), '复制密钥'));
 
-async function streamTrial(path, body, format, output) {
-  const response = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-  if (!response.ok) throw new Error((await response.json()).error?.message ?? '模型请求失败');
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  let pending = '';
-  let text = '';
-  let finished = false;
-  try {
-    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-      pending += chunk.value;
-      for (let end; (end = pending.indexOf('\n\n')) >= 0;) {
-        const frame = pending.slice(0, end);
-        pending = pending.slice(end + 2);
-        const data = frame.split('\n').find(line => line.startsWith('data: '))?.slice(6);
-        if (data === undefined) continue;
-        if (data === '[DONE]') { finished = true; continue; }
-        const event = JSON.parse(data);
-        if (event.error) throw new Error(event.error.message);
-        let delta;
-        if (format === 'anthropic') {
-          if (event.type === 'content_block_delta') delta = event.delta.text;
-          if (event.type === 'message_stop') finished = true;
-        } else if (format === 'gemini') {
-          const candidate = event.candidates?.[0];
-          delta = candidate?.content?.parts?.map(part => part.text ?? '').join('');
-          if (candidate?.finishReason) finished = true;
-        } else delta = event.choices?.[0]?.delta?.content;
-        if (delta) {
-          text += delta;
-          output.textContent = text;
-        }
-      }
-    }
-    if (!finished) throw new Error('流式响应未完整结束');
-    if (!text) output.textContent = '';
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
-}
-
-get('test').addEventListener('submit', event => {
-  event.preventDefault();
-  void run(async () => {
-    const model = get('test-model').value;
-    const text = get('prompt').value;
-    const format = active;
-    const output = get('output');
-    output.hidden = false;
-    output.textContent = '等待模型回复…';
-    try {
-      const messages = [{role: 'user', content: text}];
-      if (format === 'anthropic') {
-        await streamTrial('/admin/test/v1/messages', {model, messages, max_tokens: 512}, format, output);
-      } else if (format === 'gemini') {
-        await streamTrial('/admin/test/v1beta/models/' + encodeURIComponent(model) + ':streamGenerateContent?alt=sse', {
-          contents: [{role: 'user', parts: [{text}]}], generationConfig: {maxOutputTokens: 512}
-        }, format, output);
-      } else {
-        await streamTrial('/admin/test/v1/chat/completions', {model, messages, max_completion_tokens: 512}, format, output);
-      }
-    } catch (error) { output.textContent = error.message; }
-  });
-});
 async function loadPanel() {
   const status = await call('/admin/status');
   get('admin-form').hidden = true;
