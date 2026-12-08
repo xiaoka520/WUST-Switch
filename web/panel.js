@@ -17,7 +17,7 @@ const formats = {
   gemini: {base: '/v1beta', method: 'POST /models/{model}:generateContent', header: 'x-goog-api-key'}
 };
 const schoolStates = {stopped: '等待学校登录', ready: '会话可用', restoring: '正在续期',
-  password: '等待学校账密', verification: '等待二次验证', passkey: '需要通行密钥登录'};
+  handoff: '等待 HiAgent 会话', password: '等待学校账密', verification: '等待二次验证', passkey: '需要通行密钥登录'};
 
 function choose(format) {
   active = format;
@@ -51,6 +51,7 @@ function setStatus(result) {
   get('status').lastChild.textContent = state;
   get('status').dataset.ready = String(ready);
   get('school-state').textContent = state;
+  get('login').textContent = result.state === 'handoff' ? '重试连接 HiAgent' : '学校登录';
   get('connected-actions').hidden = !ready;
   get('passkey-login').hidden = !result.passkeyRegistered || ready;
   get('passkey').hidden = mode !== 'hiagent' || result.passkeyRegistered;
@@ -140,7 +141,11 @@ get('school-password').addEventListener('submit', event => {
     let result;
     try { result = await call('/admin/login/password', input); }
     catch (error) {
-      await startLogin().catch(() => {});
+      const state = await call('/admin/status').catch(() => null);
+      if (state?.state === 'handoff') {
+        showForm();
+        setStatus(state);
+      } else await startLogin().catch(() => {});
       feedback(error.message, true);
       return;
     }
@@ -157,7 +162,12 @@ get('mfa').addEventListener('submit', event => {
   void run(async () => {
     const code = get('mfa-code').value.trim();
     get('mfa-code').value = '';
-    await loggedIn(await call('/admin/login/code', {method: get('mfa-mode').value, code}));
+    try { await loggedIn(await call('/admin/login/code', {method: get('mfa-mode').value, code})); }
+    catch (error) {
+      const state = await call('/admin/status').catch(() => null);
+      if (state?.state === 'handoff') { showForm(); setStatus(state); }
+      throw error;
+    }
   });
 });
 

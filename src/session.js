@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { parse } from 'parse5';
 import { HttpError } from './protocol.js';
 import { ajax, attributes, casForm, cookie, encryptCAS, fetchSchool, hiagent, market, newJar, nodes,
-  postForm, readJSON, school, trust, trustedURL } from './school-http.js';
+  openHiAgent, postForm, readJSON, school, trust, trustContinuation, trustedURL } from './school-http.js';
 import { assertPasskey, createPasskey } from './school-passkey.js';
 import { verifySchoolSlider } from './school-slider.js';
 
@@ -99,11 +99,18 @@ export class SchoolSession {
   async #cas(jar) {
     let landing = await fetchSchool(jar, market, {follow: true});
     let url = new URL(landing.url);
+    const continuation = trustContinuation(url);
     if (url.origin === trust) {
       await landing.body?.cancel();
       const config = await fetchSchool(jar, trust + '/passport/v1/public/authConfig?clientType=SDPBrowserClient&platform=Mac&lang=zh-CN&mod=1',
         {headers: ajax(url)});
       const data = (await readJSON(config)).data;
+      if (continuation && Number(data?.isLogin) === 1) {
+        const app = await openHiAgent(jar, {continuation, referer: url});
+        await app.body?.cancel();
+        const url = new URL(app.url);
+        return {jar, url, verifiedLanding: url};
+      }
       const candidates = [...(Array.isArray(data?.firstAuth) ? data.firstAuth : []),
         ...(Array.isArray(data?.authServerInfoList) ? data.authServerInfoList.map(item => item.loginUrl) : [])];
       let cas;
@@ -126,9 +133,11 @@ export class SchoolSession {
           {headers: ajax(url)});
         await bfp.body?.cancel();
       }
-      return {jar, url, html: await landing.text()};
+      return {jar, url, continuation, html: await landing.text()};
     }
-    return {jar, url, html: await landing.text()};
+    const verifiedLanding = landing.ok && url.origin === hiagent ? url : undefined;
+    await landing.body?.cancel();
+    return {jar, url, continuation, verifiedLanding};
   }
 
   async #mfa(pending, html, url) {
@@ -162,17 +171,29 @@ export class SchoolSession {
       throw new HttpError(401, '学校未接受登录，请核对账号、密码或通行密钥后重试');
     }
     await response.body?.cancel();
+    if (!response.ok || url.origin === school) throw new HttpError(503, '学校登录回调未完成（HTTP ' + response.status + '）');
+    if (url.origin === hiagent) pending.verifiedLanding = url;
+    // CAS accepted the sign-in. Keep the candidate jar temporarily for a handoff retry.
+    pending.handoff = {referer: url, expires: Date.now() + 120_000};
+    this.#pending = pending;
+    if (this.status !== 'ready') this.status = 'handoff';
     return this.#activate(pending);
   }
 
   async #activate(pending) {
-    const landing = await fetchSchool(pending.jar, market, {follow: true});
-    const url = new URL(landing.url);
-    await landing.body?.cancel();
-    if (url.origin !== hiagent || !landing.ok) throw new HttpError(503, '学校已返回，但 HiAgent 会话尚未建立');
+    if (!pending.verifiedLanding) {
+      const landing = await openHiAgent(pending.jar, {continuation: pending.continuation, referer: pending.handoff?.referer});
+      pending.verifiedLanding = new URL(landing.url);
+      await landing.body?.cancel();
+    }
+    const referer = pending.verifiedLanding.href;
     const probe = await this.#hiagent(pending.jar, modelsURL,
-      {Filter: {Types: ['text-generation'], IsPublished: true}, ListOpt: {PageNumber: 1, PageSize: 1}});
-    if (!probe.ok || !(await readJSON(probe)).Result) throw new HttpError(503, 'HiAgent 尚未确认学校会话');
+      {Filter: {Types: ['text-generation'], IsPublished: true}, ListOpt: {PageNumber: 1, PageSize: 1}}, {referer});
+    if (!probe.ok || !probe.headers.get('content-type')?.includes('json')) {
+      await probe.body?.cancel();
+      throw new HttpError(503, '已进入 HiAgent 页面，但模型接口未确认会话（HTTP ' + probe.status + '）');
+    }
+    if (!(await readJSON(probe)).Result) throw new HttpError(503, '已进入 HiAgent 页面，但模型接口未返回会话结果');
     await savePrivate(this.cookieFile, {cookies: pending.jar.serializeSync()});
     this.jar = pending.jar;
     this.#trustedSession = true;
@@ -185,6 +206,7 @@ export class SchoolSession {
 
   async startLogin() {
     return this.#exclusive(async () => {
+      if (this.#pending?.handoff?.expires > Date.now()) return this.#activate(this.#pending);
       // Try a separate jar so a failed sign-in cannot replace a working session.
       this.#pending = undefined;
       const pending = await this.#cas(newJar());
@@ -255,10 +277,10 @@ export class SchoolSession {
     });
   }
 
-  async #hiagent(jar, url, payload, {signal, stream = false} = {}) {
+  async #hiagent(jar, url, payload, {signal, stream = false, referer = market} = {}) {
     const token = await cookie(jar, url, 'x-csrf-token');
     return fetchSchool(jar, url, {method: 'POST', signal, timeout: stream ? 120_000 : 30_000,
-      headers: {'Content-Type': 'application/json', Origin: hiagent, Referer: market,
+      headers: {'Content-Type': 'application/json', Origin: hiagent, Referer: referer,
         Accept: stream ? 'text/event-stream' : 'application/json', ...(token ? {'x-csrf-token': token} : {})},
       body: JSON.stringify(payload)});
   }

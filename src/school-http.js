@@ -116,3 +116,45 @@ export function encryptCAS(value, salt) {
   const cipher = createCipheriv('aes-' + key.length * 8 + '-cbc', key, Buffer.from(random(16)));
   return Buffer.concat([cipher.update(random(64) + value, 'utf8'), cipher.final()]).toString('base64');
 }
+
+const trustVerifyPath = '/controller/v1/public/verify';
+const shortcutPath = '/portal/shortcut.html';
+
+/** Recover the aTrust resource URL the portal remembers while CAS is in progress. */
+export function trustContinuation(page) {
+  if (page.origin !== trust || page.pathname !== shortcutPath) return null;
+  const ticket = page.searchParams.get('t');
+  if (ticket && /^[A-Za-z0-9._~%+=/-]{1,8192}$/.test(ticket)) {
+    const next = new URL(trustVerifyPath, trust);
+    next.searchParams.set('t', ticket);
+    return next;
+  }
+  const resource = page.searchParams.get('appUrl');
+  if (!resource?.startsWith(trustVerifyPath + '?')) return null;
+  const next = new URL(resource, trust);
+  if (next.origin !== trust || next.pathname !== trustVerifyPath || !next.searchParams.get('t') || next.hash) return null;
+  return next;
+}
+
+export async function openHiAgent(jar, {continuation, referer, signal} = {}) {
+  let response = await fetchSchool(jar, continuation ?? market, {
+    follow: true, signal, headers: referer ? {Referer: String(referer)} : undefined
+  });
+  if (response.ok && new URL(response.url).origin === hiagent) return response;
+  if (continuation) {
+    // The portal ticket can expire while the user enters an OTP. Ask HiAgent for a fresh one.
+    await response.body?.cancel();
+    response = await fetchSchool(jar, market, {follow: true, signal});
+  }
+  const page = new URL(response.url);
+  if (response.ok && page.origin === hiagent) return response;
+  if (page.origin === trust && page.pathname === shortcutPath) {
+    const nextService = page.searchParams.get('nextService');
+    await response.body?.cancel();
+    if (nextService) throw new HttpError(503, 'aTrust 要求继续验证，当前尚未授权访问 HiAgent');
+    throw new HttpError(503, 'aTrust 仍返回门户登录页，尚未授权访问 HiAgent');
+  }
+  await response.body?.cancel();
+  if (page.origin === school) throw new HttpError(503, '学校会话需要重新认证后才能访问 HiAgent');
+  throw new HttpError(503, 'HiAgent 页面未通过会话校验（HTTP ' + response.status + '）');
+}
