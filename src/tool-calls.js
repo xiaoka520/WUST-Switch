@@ -3,7 +3,8 @@ import { HttpError } from './protocol.js';
 
 const dsml = '｜｜DSML｜｜';
 const dsmlWrappers = [' calls', ' function_calls', ' tool_calls', 'function_calls', 'tool_calls'];
-const markers = ['<wust_tool_calls>', '<seed:tool_call>', 'seed:tool_call<function',
+const wustWrappers = ['wust_tool_calls', 'wust_tool_call', 'wust_tool_call_calls'];
+const markers = [...wustWrappers.map(wrapper => '<' + wrapper + '>'), '<seed:tool_call>', 'seed:tool_call<function',
   ...dsmlWrappers.map(wrapper => '<' + dsml + wrapper + '>')];
 const maxPayload = 512 * 1024;
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -75,13 +76,29 @@ function taggedCalls(markup) {
   return calls;
 }
 
+function singularCalls(markup) {
+  const calls = [];
+  const element = /\s*<wust_tool_call>\s*<name>\s*([\w-]{1,64})\s*<\/name>\s*<arguments>\s*([\s\S]*?)\s*<\/arguments>\s*<\/wust_tool_call>\s*/gy;
+  for (let offset = 0; offset < markup.length;) {
+    element.lastIndex = offset;
+    const match = element.exec(markup);
+    if (!match) throw new Error('invalid tool call');
+    calls.push({name: match[1], arguments: JSON.parse(match[2])});
+    offset = element.lastIndex;
+  }
+  return calls;
+}
+
 function collectCalls(markup, native, input) {
   try {
     if (markup && native.size) throw new Error('mixed tool formats');
     let calls = [...native].sort(([left], [right]) => left - right).map(([, call]) => call);
     if (markup) {
-      const match = /^<wust_tool_calls>\s*([\s\S]*?)\s*<\/wust_tool_calls>\s*$/.exec(markup);
-      calls = match ? JSON.parse(match[1]) : taggedCalls(markup);
+      const match = /^<(wust_tool_calls?|wust_tool_call_calls)>\s*([\s\S]*?)\s*<\/\1>\s*$/.exec(markup);
+      if (match?.[2].startsWith('[')) calls = JSON.parse(match[2]);
+      else if (match?.[2].startsWith('{')) calls = [JSON.parse(match[2])];
+      else if (markup.startsWith('<wust_tool_call>')) calls = singularCalls(markup);
+      else calls = taggedCalls(markup);
     }
     if (!Array.isArray(calls) || calls.length < 1 || calls.length > (input.parallelTools ? 16 : 1)) throw new Error('invalid call count');
     return calls.map(item => {

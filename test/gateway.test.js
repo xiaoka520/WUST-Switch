@@ -160,6 +160,17 @@ test('网关将 Seed、DSML 和原生工具流转成 OpenAI 调用，并用执�
           '<parameter name="command" string="true">pwd</parameter></function></seed:tool_call>'});
       } else if (turn === 'shell') {
         yield frame({content: '<wust_tool_calls>[{"name":"bash","arguments":{"command":"echo test"}}]</wust_tool_calls>'});
+      } else if (turn === 'question') {
+        yield frame({content: '<wust_tool_'});
+        yield frame({content: 'call> <name>ask_user_question</name> <arguments> ' + JSON.stringify({questions: [
+          {id: 'topic', header: '文章主题', question: '您希望写什么主题？', options: [
+            {label: '科技与人工智能', description: 'AI 对生活的影响'}, {label: '生活与成长', description: '阅读与习惯'}
+          ]}
+        ]}) + ' </arguments> </wust_tool_call>'});
+      } else if (turn === 'question-alias') {
+        yield frame({content: '<wust_tool_call_c'});
+        yield frame({content: 'alls>[{"name":"ask_user_question","arguments":{"questions":[{"id":"topic",' +
+          '"question":"请选择文章主题","options":[{"label":"科技与人工智能"},{"label":"生活与成长"}]}]}}]</wust_tool_call_calls>'});
       } else yield frame({content: '已保存。'});
       yield 'data: [DONE]\n\n';
     })();
@@ -211,6 +222,19 @@ test('网关将 Seed、DSML 和原生工具流转成 OpenAI 调用，并用执�
   const command = await (await post({...input, tools: [bash], stream: false})).json();
   assert.deepEqual(JSON.parse(command.choices[0].message.tool_calls[0].function.arguments), {command: 'echo test'});
   assert.equal((await post({...input, stream: false})).status, 502);
+
+  turn = 'question';
+  const question = {type: 'function', function: {name: 'ask_user_question', parameters: {type: 'object',
+    properties: {questions: {type: 'array', items: {type: 'object', required: ['id', 'question', 'options']}}}, required: ['questions']}}};
+  const questionStream = await (await post({...input, tools: [question]})).text();
+  assert.doesNotMatch(questionStream, /<wust_tool_call>/);
+  const questionCall = questionStream.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)))
+    .flatMap(chunk => chunk.choices).find(choice => choice.delta.tool_calls).delta.tool_calls[0];
+  assert.equal(questionCall.function.name, 'ask_user_question');
+  assert.equal(JSON.parse(questionCall.function.arguments).questions[0].options[0].label, '科技与人工智能');
+  turn = 'question-alias';
+  const alias = await (await post({...input, tools: [question], stream: false})).json();
+  assert.equal(alias.choices[0].message.tool_calls[0].function.name, 'ask_user_question');
 });
 
 test('上游突然中断不会被报告成完整回复', async () => {
