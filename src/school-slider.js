@@ -21,16 +21,18 @@ function decodeImages(challenge) {
   const secret = source.subarray(-16).toString('ascii');
   if (source.length < 40 || !/^[!-~]{16}$/.test(secret)) return null;
   const picture = Buffer.from(challenge.bigImage, 'base64');
+  const pieceBytes = source.subarray(0, -16);
+  const jpegBackground = picture[0] === 0xff && picture[1] === 0xd8;
   const readPNG = data => {
     if (data.length < 24 || data.readUInt32BE(16) > 2048 || data.readUInt32BE(20) > 2048) return null;
     return PNG.sync.read(data);
   };
   try {
-    const piece = readPNG(source.subarray(0, -16));
-    const background = picture[0] === 0xff && picture[1] === 0xd8
+    const piece = readPNG(pieceBytes);
+    const background = jpegBackground
       ? jpeg.decode(picture, {useTArray: true, maxResolutionInMP: 4, maxMemoryUsageInMB: 48})
       : readPNG(picture);
-    return piece && background ? {piece, background, secret} : null;
+    return piece && background ? {piece, background, secret, picture, pieceBytes, jpegBackground} : null;
   } catch { return null; }
 }
 
@@ -110,20 +112,78 @@ function movement(canvasLength, moveLength) {
   return {canvasLength, moveLength, tracks};
 }
 
-export async function verifySchoolSlider(jar, url, signal) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    let matched;
-    for (let refresh = 0; refresh < 10 && !matched; refresh++) {
-      signal?.throwIfAborted();
-      const response = await fetchSchool(jar, school + '/authserver/common/openSliderCaptcha.htl', {headers: ajax(url), signal});
-      matched = matchSlider(await readJSON(response));
-    }
-    if (!matched) throw new HttpError(502, '学校滑块暂时无法可靠匹配，请稍后登录');
-    const track = movement(matched.canvasLength, matched.moveLength);
-    await delay(1400, undefined, {signal});
-    const response = await postForm(jar, school + '/authserver/common/verifySliderCaptcha.htl',
-      {sign: encryptCAS(JSON.stringify(track), matched.secret)}, {referer: url, xhr: true, signal});
-    if (String((await readJSON(response)).errorCode) === '1') return;
+export async function schoolNeedsSlider(jar, login, username, signal) {
+  const url = new URL('/authserver/checkNeedCaptcha.htl', school);
+  url.searchParams.set('username', username);
+  const result = await fetchSchool(jar, url, {headers: ajax(login), signal});
+  if (!result.ok) {
+    await result.body?.cancel();
+    return true;
   }
-  throw new HttpError(400, '学校未通过滑块校验，请重试登录');
+  const status = await readJSON(result).catch(() => null);
+  return status?.isNeed !== false;
+}
+
+export class SchoolSliderRejected extends Error {}
+
+async function sliderChallenge(jar, login, signal) {
+  return readJSON(await fetchSchool(jar, school + '/authserver/common/openSliderCaptcha.htl',
+    {headers: ajax(login), signal}));
+}
+
+async function submitSlider(jar, login, secret, track, signal) {
+  const response = await postForm(jar, school + '/authserver/common/verifySliderCaptcha.htl',
+    {sign: encryptCAS(JSON.stringify(track), secret)}, {referer: login, xhr: true, signal});
+  const result = await readJSON(response);
+  return response.ok && String(result.errorCode) === '1';
+}
+
+export async function prepareManualSlider(jar, login, signal) {
+  const challenge = await sliderChallenge(jar, login, signal);
+  const images = decodeImages(challenge);
+  if (!images) throw new HttpError(502, '学校返回的滑块图片无法显示');
+  const {piece, background, picture, pieceBytes, secret, jpegBackground} = images;
+  const fullHeight = Math.abs(piece.height - background.height) <= 2;
+  const y = fullHeight ? 0 : challenge.yHeight;
+  if (!Number.isInteger(y) || y < 0 || y + (fullHeight ? background.height : piece.height) > background.height ||
+      piece.width !== challenge.tagWidth || piece.width >= background.width) {
+    throw new HttpError(502, '学校返回的滑块尺寸异常');
+  }
+  return {secret, display: {
+    background: 'data:image/' + (jpegBackground ? 'jpeg' : 'png') + ';base64,' + picture.toString('base64'),
+    piece: 'data:image/png;base64,' + pieceBytes.toString('base64'),
+    pieceWidth: 280 * piece.width / background.width,
+    pieceHeight: fullHeight ? 155 : 155 * piece.height / background.height,
+    pieceY: 155 * y / background.height
+  }};
+}
+
+export function manualSliderTrack(input) {
+  const {moveLength, tracks} = input ?? {};
+  if (!Number.isFinite(moveLength) || moveLength <= 0 || moveLength > 240 ||
+      !Array.isArray(tracks) || tracks.length < 3 || tracks.length > 1000 ||
+      tracks.some(point => !point || !Number.isFinite(point.a) || point.a < 0 || point.a > 240 ||
+        !Number.isFinite(point.b) || Math.abs(point.b) > 500 ||
+        !Number.isInteger(point.c) || point.c < 0 || point.c > 60_000) ||
+      tracks[0].a !== 0 || tracks[0].b !== 0 || tracks[0].c !== 0 ||
+      tracks.at(-1).a !== moveLength || tracks.reduce((sum, point) => sum + point.c, 0) > 60_000) {
+    throw new HttpError(400, '请拖动滑块后重新提交');
+  }
+  return {canvasLength: 280, moveLength, tracks: tracks.map(({a, b, c}) => ({a, b, c}))};
+}
+
+export async function verifyManualSlider(jar, login, secret, input, signal) {
+  return submitSlider(jar, login, secret, manualSliderTrack(input), signal);
+}
+
+export async function verifySchoolSlider(jar, url, signal) {
+  let matched;
+  for (let refresh = 0; refresh < 5 && !matched; refresh++) {
+    signal?.throwIfAborted();
+    matched = matchSlider(await sliderChallenge(jar, url, signal));
+  }
+  if (!matched) throw new SchoolSliderRejected();
+  const track = movement(matched.canvasLength, matched.moveLength);
+  await delay(1400, undefined, {signal});
+  if (!(await submitSlider(jar, url, matched.secret, track, signal))) throw new SchoolSliderRejected();
 }

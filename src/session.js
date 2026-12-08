@@ -4,9 +4,9 @@ import { join } from 'node:path';
 import { parse } from 'parse5';
 import { HttpError } from './protocol.js';
 import { ajax, attributes, casForm, cookie, encryptCAS, fetchSchool, hiagent, market, newJar, nodes,
-  openHiAgent, postForm, readJSON, school, trust, trustContinuation, trustedURL } from './school-http.js';
+  openHiAgent, postForm, readJSON, school, schoolLoginRejection, trust, trustContinuation, trustedURL } from './school-http.js';
 import { assertPasskey, createPasskey } from './school-passkey.js';
-import { verifySchoolSlider } from './school-slider.js';
+import { prepareManualSlider, SchoolSliderRejected, schoolNeedsSlider, verifyManualSlider, verifySchoolSlider } from './school-slider.js';
 
 const loginPath = '/authserver/login';
 const reauthPath = '/authserver/reAuthCheck/reAuthLoginView.do';
@@ -80,6 +80,7 @@ export class SchoolSession {
   async publicState() {
     await this.ready;
     return {state: this.status, passkeyRegistered: Boolean(this.#credential?.binding),
+      slider: this.#pending?.expires > Date.now() ? this.#pending.slider?.display : undefined,
       verification: this.#pending?.reauth && this.#publicMFA(this.#pending.reauth)};
   }
 
@@ -166,9 +167,21 @@ export class SchoolSession {
     const url = new URL(response.url);
     if (url.origin === school && url.pathname === reauthPath) return this.#mfa(pending, await response.text(), url);
     if (url.origin === school && url.pathname === loginPath) {
-      await response.body?.cancel();
+      const outcome = schoolLoginRejection(await response.text());
       this.#pending = undefined;
-      throw new HttpError(401, '学校未接受登录，请核对账号、密码或通行密钥后重试');
+      if (this.status !== 'ready') this.status = 'stopped';
+      if (process.env.WS_AUTH_TRACE === '1') {
+        console.info('[school-auth] ' + JSON.stringify({event: 'cas-form-returned', status: response.status, outcome}));
+      }
+      const action = {
+        locked: [403, '学校提示账号已锁定或停用，请在统一认证门户处理'],
+        passwordExpired: [403, '学校提示密码已过期，请在统一认证门户更新'],
+        verification: [400, '学校返回了验证码错误或要求重新验证'],
+        multifactor: [503, '学校要求二次验证，但返回的页面未提供可识别的验证跳转'],
+        expired: [400, '学校登录表单或会话已过期，请重新登录'],
+        credentials: [401, '学校明确返回账号或密码错误']
+      }[outcome] ?? [502, 'CAS 返回了登录表单，学校没有给出可识别的失败原因'];
+      throw new HttpError(...action);
     }
     await response.body?.cancel();
     if (!response.ok || url.origin === school) throw new HttpError(503, '学校登录回调未完成（HTTP ' + response.status + '）');
@@ -207,6 +220,9 @@ export class SchoolSession {
   async startLogin() {
     return this.#exclusive(async () => {
       if (this.#pending?.handoff?.expires > Date.now()) return this.#activate(this.#pending);
+      if (this.#pending?.expires > Date.now() && this.#pending.slider) {
+        return {state: 'slider', slider: this.#pending.slider.display};
+      }
       // Try a separate jar so a failed sign-in cannot replace a working session.
       this.#pending = undefined;
       const pending = await this.#cas(newJar());
@@ -229,10 +245,61 @@ export class SchoolSession {
       }
       const username = requireText(input?.username);
       const password = requireText(input?.password, 4096);
-      await verifySchoolSlider(pending.jar, pending.url, signal);
       const body = {...pending.form.fields, username, password: encryptCAS(password, pending.form.salt), captcha: ''};
-      return this.#land(pending, await postForm(pending.jar, pending.url, body, {follow: true, signal}));
+      if (await schoolNeedsSlider(pending.jar, pending.url, username, signal)) {
+        try { await verifySchoolSlider(pending.jar, pending.url, signal); }
+        catch (error) {
+          if (!(error instanceof SchoolSliderRejected)) throw error;
+          const result = await this.#showSlider(pending, signal);
+          // Retain the encrypted CAS form in memory only, until this login is completed or expires.
+          pending.submission = body;
+          setTimeout(() => {
+            delete pending.submission;
+            delete pending.slider;
+            if (this.#pending === pending && this.status === 'slider') this.status = 'stopped';
+          }, Math.max(0, pending.expires - Date.now())).unref();
+          return result;
+        }
+      }
+      return this.#submitPassword(pending, body, signal);
     });
+  }
+
+  async #showSlider(pending, signal) {
+    const challenge = await prepareManualSlider(pending.jar, pending.url, signal);
+    pending.slider = {secret: challenge.secret, display: {...challenge.display, id: randomUUID()}};
+    if (this.status !== 'ready') this.status = 'slider';
+    return {state: 'slider', slider: pending.slider.display};
+  }
+
+  #sliderPending() {
+    const pending = this.#pending;
+    if (!pending?.submission || pending.expires < Date.now()) {
+      throw new HttpError(400, '学校登录已过期，请重新登录');
+    }
+    return pending;
+  }
+
+  async refreshSlider(_input, signal) {
+    return this.#exclusive(async () => this.#showSlider(this.#sliderPending(), signal));
+  }
+
+  async submitSlider(input, signal) {
+    return this.#exclusive(async () => {
+      const pending = this.#sliderPending();
+      const slider = pending.slider;
+      if (!slider || input?.id !== slider.display.id) throw new HttpError(400, '验证码已更新，请使用新滑块');
+      const verified = await verifyManualSlider(pending.jar, pending.url, slider.secret, input, signal);
+      if (!verified) return {...await this.#showSlider(pending, signal), retry: true};
+      const body = pending.submission;
+      delete pending.slider;
+      delete pending.submission;
+      return this.#submitPassword(pending, body, signal);
+    });
+  }
+
+  async #submitPassword(pending, body, signal) {
+    return this.#land(pending, await postForm(pending.jar, pending.url, body, {follow: true, signal}));
   }
 
   async #mfaMethod(pending, method) {

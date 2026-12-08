@@ -75,6 +75,16 @@
               <input id="school-secret" type="password" autocomplete="current-password" required>
               <button id="submit-password" type="submit">登录学校</button>
             </form>
+            <form id="school-slider" hidden>
+              <p>自动校验未通过。请拖动滑块，让拼图对准缺口。</p>
+              <canvas id="slider-picture" width="280" height="155" aria-label="学校滑块验证码"></canvas>
+              <div id="slider-track"><button id="slider-thumb" type="button" aria-label="拖动学校验证码滑块">→</button></div>
+              <p id="slider-state" aria-live="polite"></p>
+              <div class="actions">
+                <button id="slider-submit" type="submit" disabled>验证并继续登录</button>
+                <button id="slider-refresh" class="secondary" type="button">换一张</button>
+              </div>
+            </form>
             <form id="mfa" hidden>
               <label for="mfa-mode">学校二次验证</label>
               <select id="mfa-mode"></select>

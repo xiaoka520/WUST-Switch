@@ -69,7 +69,7 @@ async function chooseMethod(question, methods, selected) {
   return value;
 }
 
-async function terminalLogin(request, question, passkey) {
+async function terminalLogin(request, question, passkey, webBase) {
   let result;
   if (passkey) {
     const pin = await question('通行密钥口令：', true);
@@ -82,6 +82,10 @@ async function terminalLogin(request, question, passkey) {
       const password = await question('学校密码：', true);
       result = await requestJSON(request, '/admin/login/password', {username, password});
     }
+  }
+  if (result.slider) {
+    console.log('自动校验未通过，请在面板手动拖动滑块继续登录：' + webBase);
+    return;
   }
   if (result.verification) {
     const method = await chooseMethod(question, result.verification.methods, result.verification.selected);
@@ -218,7 +222,7 @@ async function main() {
       console.log(command === 'login' ? '在面板完成学校登录：' + webBase : '在面板登记学校通行密钥：' + webBase);
     } else if (command === 'login') {
       if (state.state === 'ready') console.log('学校会话可用。运行 key 生成网关 API 密钥。');
-      else await terminalAuth(question => terminalLogin(request, question, !values.password && (values.passkey || state.passkeyRegistered)));
+      else await terminalAuth(question => terminalLogin(request, question, !values.password && (values.passkey || state.passkeyRegistered), webBase));
     } else await terminalAuth(question => terminalEnroll(request, question));
   } else if (['models', 'refresh'].includes(command)) {
     const response = command === 'refresh' ? await request('/admin/refresh', {}) : await request('/admin/models');

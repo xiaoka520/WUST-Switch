@@ -80,3 +80,8 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--bo
 [hidden] { display: none !important; }
 .actions { flex-wrap: wrap; }
 .key-output, #enrollment-fields, #registration-verification { display: grid; gap: 8px; margin-top: 10px; }
+
+#slider-picture, #slider-track { width: min(280px, 100%); border-radius: 7px; }
+#slider-picture { background: #111721; }
+#slider-track { background: #111721; border: 1px solid #374354; }
+#slider-thumb { width: 14.286%; padding-inline: 0; touch-action: none; user-select: none; cursor: grab; }

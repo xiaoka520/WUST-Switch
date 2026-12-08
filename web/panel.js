@@ -10,6 +10,7 @@ let loading = false;
 let active = 'openai';
 let catalog = [];
 let enrolling = false;
+let sliderDrag;
 
 const formats = {
   openai: {base: '/v1', method: 'POST /chat/completions', header: 'Authorization: Bearer'},
@@ -17,7 +18,7 @@ const formats = {
   gemini: {base: '/v1beta', method: 'POST /models/{model}:generateContent', header: 'x-goog-api-key'}
 };
 const schoolStates = {stopped: '等待学校登录', ready: '会话可用', restoring: '正在续期',
-  handoff: '等待 HiAgent 会话', password: '等待学校账密', verification: '等待二次验证', passkey: '需要通行密钥登录'};
+  handoff: '等待 HiAgent 会话', slider: '等待手动滑块验证', password: '等待学校账密', verification: '等待二次验证', passkey: '需要通行密钥登录'};
 
 function choose(format) {
   active = format;
@@ -41,6 +42,7 @@ function toggle() {
   get('generate-key').disabled = loading || !ready;
   get('passkey').disabled = loading || !ready;
   get('submit-password').disabled = loading;
+  get('slider-submit').disabled = loading || !sliderDrag;
   get('send').disabled = loading || !ready || !catalog.length || !key;
 }
 
@@ -59,7 +61,8 @@ function setStatus(result) {
   get('passkey-name').textContent = result.passkeyLabel ?? '';
   checkedKey = result.apiKeyCreated;
   get('generate-key').textContent = checkedKey ? '显示网关 API 密钥' : '生成网关 API 密钥';
-  if (result.verification && !ready) showMFA(result.verification);
+  if (result.slider) showSlider(result.slider);
+  else if (result.verification && !ready) showMFA(result.verification);
   toggle();
 }
 
@@ -106,7 +109,7 @@ async function run(action) {
 }
 
 function showForm(form) {
-  for (const id of ['school-password', 'mfa', 'passkey-form']) get(id).hidden = id !== form;
+  for (const id of ['school-password', 'school-slider', 'mfa', 'passkey-form']) get(id).hidden = id !== form;
 }
 
 function showMFA(mfa) {
@@ -116,7 +119,97 @@ function showMFA(mfa) {
   showForm('mfa');
 }
 
+const sliderThumb = get('slider-thumb');
+const sliderCanvas = get('slider-picture');
+const sliderContext = sliderCanvas.getContext('2d');
+let sliderChallenge;
+let activePointer;
+
+function drawSlider(move = 0) {
+  const picture = sliderChallenge;
+  sliderContext.clearRect(0, 0, 280, 155);
+  if (picture?.background.complete && picture.background.naturalWidth) {
+    sliderContext.drawImage(picture.background, 0, 0, 280, 155);
+  }
+  if (picture?.piece.complete && picture.piece.naturalWidth) {
+    sliderContext.drawImage(picture.piece, move, picture.pieceY, picture.pieceWidth, picture.pieceHeight);
+  }
+  sliderThumb.style.transform = 'translateX(' + move / 280 * get('slider-track').clientWidth + 'px)';
+}
+
+function showSlider(data, retry = false) {
+  const picture = {...data, background: new Image(), piece: new Image()};
+  sliderChallenge = picture;
+  sliderDrag = undefined;
+  activePointer = undefined;
+  showForm('school-slider');
+  get('school-state').textContent = '等待手动滑块验证';
+  get('slider-state').textContent = retry ? '学校未通过校验，已更换验证码。' : '';
+  for (const [image, src] of [[picture.background, data.background], [picture.piece, data.piece]]) {
+    image.onload = () => { if (sliderChallenge === picture) drawSlider(sliderDrag?.moveLength); };
+    image.src = src;
+  }
+  drawSlider();
+  toggle();
+}
+
+sliderThumb.addEventListener('pointerdown', event => {
+  if (!event.isTrusted || event.button !== 0 || !sliderChallenge || loading ||
+      !sliderChallenge.background.naturalWidth || !sliderChallenge.piece.naturalWidth) return;
+  const scale = 280 / get('slider-track').clientWidth;
+  activePointer = {id: event.pointerId, x: event.clientX, y: event.clientY, t: event.timeStamp, scale,
+    tracks: [{a: 0, b: 0, c: 0}]};
+  sliderDrag = undefined;
+  sliderThumb.setPointerCapture(event.pointerId);
+  toggle();
+});
+
+function slide(event) {
+  const pointer = activePointer;
+  if (!event.isTrusted || !pointer || event.pointerId !== pointer.id || pointer.tracks.length >= 1000) return;
+  const a = Math.min(240, Math.max(0, (event.clientX - pointer.x) * pointer.scale));
+  pointer.tracks.push({a, b: (event.clientY - pointer.y) * pointer.scale,
+    c: Math.max(0, Math.round(event.timeStamp - pointer.t))});
+  pointer.t = event.timeStamp;
+  drawSlider(a);
+}
+sliderThumb.addEventListener('pointermove', slide);
+sliderThumb.addEventListener('pointerup', event => {
+  if (!activePointer || event.pointerId !== activePointer.id || !event.isTrusted) return;
+  slide(event);
+  const {tracks} = activePointer;
+  activePointer = undefined;
+  const moveLength = tracks.at(-1).a;
+  if (tracks.length > 2 && moveLength > 0) sliderDrag = {id: sliderChallenge.id, moveLength, tracks};
+  toggle();
+});
+sliderThumb.addEventListener('pointercancel', () => {
+  activePointer = undefined;
+  sliderDrag = undefined;
+  drawSlider();
+  toggle();
+});
+get('slider-refresh').addEventListener('click', () => run(async () => {
+  await loggedIn(await call('/admin/login/slider/refresh', {}));
+}));
+get('school-slider').addEventListener('submit', event => {
+  event.preventDefault();
+  if (!sliderDrag) return;
+  void run(async () => {
+    const drag = sliderDrag;
+    sliderDrag = undefined;
+    try { await loggedIn(await call('/admin/login/slider', drag)); }
+    catch (error) {
+      const current = await call('/admin/status').catch(() => null);
+      if (current?.slider) setStatus(current);
+      else await startLogin().catch(() => {});
+      throw error;
+    }
+  });
+});
+
 async function loggedIn(result) {
+  if (result.slider) { showSlider(result.slider, result.retry); return; }
   if (result.verification) { showMFA(result.verification); return; }
   showForm();
   setStatus(await call('/admin/status'));

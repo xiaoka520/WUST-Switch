@@ -8,6 +8,8 @@ export const trust = 'https://atrust.wust.edu.cn';
 export const hiagent = 'https://hiagent.wust.edu.cn';
 export const market = hiagent + '/product/maas/model-market';
 const allowed = new Set([school, trust, hiagent]);
+const casPageAccept = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
+const casAjaxAccept = 'application/json, text/javascript, */*; q=0.01';
 const userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
 
 export function trustedURL(value, base) {
@@ -19,6 +21,7 @@ export function trustedURL(value, base) {
 }
 
 const tracePaths = new Set(['/authserver/login', '/authserver/reAuthCheck/reAuthLoginView.do',
+  '/authserver/checkNeedCaptcha.htl', '/authserver/common/openSliderCaptcha.htl', '/authserver/common/verifySliderCaptcha.htl',
   '/passport/v1/auth/cas', '/passport/v1/auth/accessCheck', '/passport/v1/public/casLogin',
   '/passport/v1/public/authConfig', '/controller/v1/public/verify', '/portal/shortcut.html',
   '/product/maas/model-market', '/api/aigw']);
@@ -44,7 +47,8 @@ export async function fetchSchool(jar, address, options = {}) {
   let {method = 'GET', body} = options;
   const headers = new Headers(options.headers);
   headers.set('User-Agent', userAgent);
-  headers.set('Accept-Language', 'zh-CN,zh;q=0.9');
+  headers.set('Accept-Language', 'zh-CN,zh-Hans;q=0.9,en;q=0.8');
+  if (url.origin === school && !headers.has('Accept')) headers.set('Accept', casPageAccept);
   const timeout = AbortSignal.timeout(options.timeout ?? 30_000);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   for (let count = 0; count <= 12; count++) {
@@ -86,7 +90,7 @@ export function ajax(referer) {
 
 export async function postForm(jar, url, fields, {referer = url, xhr = false, follow = false, signal} = {}) {
   return fetchSchool(jar, url, {method: 'POST', follow, signal,
-    headers: {...(xhr ? ajax(referer) : {Referer: String(referer)}), Origin: school,
+    headers: {...(xhr ? {...ajax(referer), Accept: casAjaxAccept} : {Referer: String(referer), Accept: casPageAccept}), Origin: school,
       'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'},
     body: new URLSearchParams(fields).toString()});
 }
@@ -129,6 +133,45 @@ export function casForm(html, url, mode) {
   if (![16, 24, 32].includes(Buffer.byteLength(salt ?? ''))) throw new HttpError(502, '学校登录表单缺少加密参数');
   delete fields.passwordText;
   return {fields, salt};
+}
+
+const credentialMessages = new Set(['用户名或密码错误', '用户名或密码有误', '用户名密码错误', '账号或密码错误',
+  '账户或密码错误', '密码错误', '密码不正确', 'invalid username or password', 'invalid credentials']);
+
+export function schoolLoginRejection(html) {
+  if (html.length > 12_000_000) return 'unclassified';
+  const document = parse(html);
+  const messages = [];
+  const elements = Array.from(nodes(document));
+  const visible = node => {
+    for (let current = node; current; current = current.parentNode) {
+      const data = attributes(current);
+      const style = (data.style ?? '').replace(/\s/g, '').toLowerCase();
+      if (Object.hasOwn(data, 'hidden') || /display:none|visibility:hidden/.test(style)) return false;
+    }
+    return true;
+  };
+  for (const node of elements) {
+    const data = attributes(node);
+    const classes = (data.class ?? '').split(/\s+/);
+    if (!['showErrorTip', 'msg', 'captchaErrorTip'].includes(data.id) &&
+        data.role !== 'alert' && !classes.includes('login-error') && !classes.includes('form-error')) continue;
+    if (!visible(node)) continue;
+    const message = Array.from(nodes(node)).filter(child => child.nodeName === '#text' && visible(child) &&
+      !['script', 'style'].includes(child.parentNode?.tagName)).map(child => child.value).join('').trim().toLowerCase();
+    if (message) messages.push(message);
+  }
+  const entries = messages.join('\n');
+  if (/锁定|冻结|禁用|停用|locked|disabled/.test(entries)) return 'locked';
+  if (/密码.{0,6}(过期|到期|失效)|password.{0,16}expired/.test(entries)) return 'passwordExpired';
+  if (/验证码|滑块|captcha/.test(entries)) return 'verification';
+  if (/二次认证|二次验证|多因素|two.factor/.test(entries)) return 'multifactor';
+  if (/过期|失效|超时|expired/.test(entries)) return 'expired';
+  if (elements.some(node => attributes(node).id === 'pwdFromId') &&
+      messages.some(message => credentialMessages.has(message.split(/[，,。.!！；;\n]/, 1)[0].trim()))) {
+    return 'credentials';
+  }
+  return 'unclassified';
 }
 
 export function encryptCAS(value, salt) {
