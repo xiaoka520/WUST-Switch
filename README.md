@@ -33,6 +33,7 @@ node src/cli.js chat --model DeepSeek-V4.1-Flash --stream '请只回复 OK'
 | `WS_API_PORT` / `WS_API_BIND_HOST` | 模型 API 端口和监听地址，默认 `127.0.0.1:8765` |
 | `WS_WEB_PORT` / `WS_WEB_BIND_HOST` | Web UI 端口和监听地址，默认 `0.0.0.0:8766` |
 | `WS_API_ORIGIN` | 面板展示的 API 地址，可填 API 的 HTTPS 反代地址，例如 `https://api.example.com` |
+| `WS_AUTH_TRACE=1` | 记录脱敏的学校认证跳转，仅含站点、路径、状态码、固定指令和 Cookie 数量 |
 | `WS_STATE_DIR` | 覆盖状态目录 `.wustswitch/` |
 | `WS_WORKSPACE_ID` | 自动发现失败时指定 HiAgent 工作空间 ID |
 
@@ -54,6 +55,8 @@ docker compose exec -T wustswitch node src/cli.js models
 Compose 默认将 Web UI 发布到 `0.0.0.0:8766`，模型 API 发布到 `127.0.0.1:8765`。可用 `WS_WEB_HOST_PORT` 和 `WS_API_HOST_PORT` 分别覆盖宿主端口。若需要远程客户端直连 API，在 `.env` 设置 `WS_API_PUBLISH_HOST=0.0.0.0`，或为 API 配置 HTTPS 反向代理并设置 `WS_API_ORIGIN`。面板内「快速试用」通过管理会话执行，API 仅监听回环时仍可用。
 
 Web UI 经过公网访问时，请通过保留原始 Host 的 HTTPS 反向代理打开，学校账密与管理令牌均经该面板提交。命名卷 `wustswitch-data` 保存学校会话、通行密钥、面板管理令牌和模型 API 密钥。已有学校会话和模型 API 密钥可继续使用。
+
+排查 CAS 或 aTrust 登录时，可在部署目录运行 `WS_AUTH_TRACE=1 docker compose up -d --build`，重现后用 `docker compose logs wustswitch | grep '\[school-auth\]'` 查看脱敏跳转记录。
 
 ## API
 

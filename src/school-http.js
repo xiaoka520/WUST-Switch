@@ -1,4 +1,4 @@
-import { createCipheriv, randomInt } from 'node:crypto';
+import { createCipheriv, randomBytes, randomInt } from 'node:crypto';
 import { parse } from 'parse5';
 import { CookieJar } from 'tough-cookie';
 import { HttpError } from './protocol.js';
@@ -18,6 +18,27 @@ export function trustedURL(value, base) {
   return url;
 }
 
+const tracePaths = new Set(['/authserver/login', '/authserver/reAuthCheck/reAuthLoginView.do',
+  '/passport/v1/auth/cas', '/passport/v1/auth/accessCheck', '/passport/v1/public/casLogin',
+  '/passport/v1/public/authConfig', '/controller/v1/public/verify', '/portal/shortcut.html',
+  '/product/maas/model-market', '/api/aigw']);
+const traceParameters = ['service', 'ticket', 't', 'appUrl', 'source', 'dest', 'nextService', 'type', 'err_info'];
+function traceAddress(url) {
+  const fields = traceParameters.filter(key => url.searchParams.has(key));
+  const directive = url.searchParams.get('nextService');
+  const knownDirective = ['auth/accessCheck', 'auth/authCheck'].includes(directive) ? directive : undefined;
+  return {host: url.hostname, path: tracePaths.has(url.pathname) ? url.pathname : '(other)', fields, directive: knownDirective};
+}
+
+function traceHop(url, method, response, location, cookies, setCookies) {
+  if (process.env.WS_AUTH_TRACE !== '1' || !tracePaths.has(url.pathname)) return;
+  let next;
+  try { if (location) next = traceAddress(trustedURL(location, url)); } catch { next = 'external'; }
+  // Only known paths, parameter names and cookie counts. Never log credentials, tickets or cookie values.
+  console.info('[school-auth] ' + JSON.stringify({method, ...traceAddress(url), status: response.status,
+    next, cookiesSent: cookies ? cookies.split(';').length : 0, cookiesReceived: setCookies.length}));
+}
+
 export async function fetchSchool(jar, address, options = {}) {
   let url = trustedURL(address);
   let {method = 'GET', body} = options;
@@ -33,8 +54,10 @@ export async function fetchSchool(jar, address, options = {}) {
     let response;
     try { response = await fetch(url, {method, headers, body, redirect: 'manual', signal}); }
     catch { throw new HttpError(502, '暂时无法连接学校服务'); }
-    for (const item of response.headers.getSetCookie()) await jar.setCookie(item, url.href, {ignoreError: true});
+    const setCookies = response.headers.getSetCookie();
+    for (const item of setCookies) await jar.setCookie(item, url.href, {ignoreError: true});
     const location = response.headers.get('location');
+    traceHop(url, method, response, location, cookies, setCookies);
     if (!options.follow || ![301, 302, 303, 307, 308].includes(response.status) || !location) return response;
     await response.body?.cancel();
     const next = trustedURL(location, url);
@@ -136,23 +159,86 @@ export function trustContinuation(page) {
   return next;
 }
 
+async function trustPortalConfig(jar, page, signal) {
+  const response = await fetchSchool(jar,
+    trust + '/passport/v1/public/authConfig?clientType=SDPBrowserClient&platform=Mac&lang=zh-CN&needTicket=1',
+    {headers: ajax(page), signal});
+  if (!response.ok) {
+    await response.body?.cancel();
+    return null;
+  }
+  const result = await readJSON(response).catch(() => null);
+  return String(result?.code) === '0' ? result.data : null;
+}
+
+async function completeTrustAccessCheck(jar, page, signal) {
+  const config = await trustPortalConfig(jar, page, signal);
+  const csrf = config?.security?.csrfToken;
+  if (typeof csrf !== 'string' || !csrf) throw new HttpError(503, 'aTrust 要求访问校验，但未发放校验令牌');
+  const request = token => fetchSchool(jar, trust + '/passport/v1/auth/accessCheck', {method: 'POST', signal,
+    headers: {...ajax(page), Origin: trust, 'Content-Type': 'application/x-www-form-urlencoded',
+      'x-csrf-token': token, 'x-sdp-traceid': randomBytes(8).toString('hex')}, body: ''});
+  let response = await request(csrf);
+  // The portal retries once when the service returns a replacement CSRF token.
+  let outcome = await readJSON(response).catch(() => null);
+  const replacement = outcome?.data?.csrfToken;
+  if (String(outcome?.code) !== '0' && typeof replacement === 'string' && replacement !== csrf && replacement) {
+    response = await request(replacement);
+    outcome = await readJSON(response).catch(() => null);
+  }
+  if (!response.ok || String(outcome?.code) !== '0' || outcome?.nextService || outcome?.data?.nextService) {
+    throw new HttpError(503, 'aTrust 访问校验未通过，请在学校门户确认是否还有设备或二次验证');
+  }
+}
+
 export async function openHiAgent(jar, {continuation, referer, signal} = {}) {
+  let pageChecked = false;
+  if (referer) {
+    const callback = trustedURL(referer);
+    if (callback.origin === trust && callback.pathname === shortcutPath) {
+      const nextService = callback.searchParams.get('nextService');
+      if (nextService === 'auth/accessCheck') {
+        await completeTrustAccessCheck(jar, callback, signal);
+        pageChecked = true;
+      } else if (nextService) {
+        throw new HttpError(503, 'CAS 已返回，但 aTrust 还要求额外验证');
+      } else if (callback.searchParams.has('err_info')) {
+        throw new HttpError(503, 'aTrust 拒绝了学校 CAS 回调，请检查学校门户认证');
+      }
+    }
+  }
   let response = await fetchSchool(jar, continuation ?? market, {
     follow: true, signal, headers: referer ? {Referer: String(referer)} : undefined
   });
   if (response.ok && new URL(response.url).origin === hiagent) return response;
-  if (continuation) {
+  let page = new URL(response.url);
+  if (continuation && !(page.origin === trust && page.searchParams.get('nextService'))) {
     // The portal ticket can expire while the user enters an OTP. Ask HiAgent for a fresh one.
     await response.body?.cancel();
     response = await fetchSchool(jar, market, {follow: true, signal});
+    page = new URL(response.url);
+    if (response.ok && page.origin === hiagent) return response;
   }
-  const page = new URL(response.url);
-  if (response.ok && page.origin === hiagent) return response;
   if (page.origin === trust && page.pathname === shortcutPath) {
     const nextService = page.searchParams.get('nextService');
     await response.body?.cancel();
-    if (nextService) throw new HttpError(503, 'aTrust 要求继续验证，当前尚未授权访问 HiAgent');
-    throw new HttpError(503, 'aTrust 仍返回门户登录页，尚未授权访问 HiAgent');
+    if (!pageChecked && nextService === 'auth/accessCheck') {
+      await completeTrustAccessCheck(jar, page, signal);
+    } else if (nextService) {
+      throw new HttpError(503, 'aTrust 要求继续验证，当前尚未授权访问 HiAgent');
+    } else {
+      const config = await trustPortalConfig(jar, page, signal);
+      if (Number(config?.isLogin) === 0) throw new HttpError(503, '学校回调已返回，但 aTrust 仍将该会话识别为未登录');
+      if (Number(config?.isLogin) !== 1) throw new HttpError(503, 'aTrust 未返回可确认的门户登录状态');
+    }
+    const resume = trustContinuation(page) ?? continuation;
+    response = await fetchSchool(jar, resume ?? market, {follow: true, signal, headers: {Referer: page.href}});
+    page = new URL(response.url);
+    if (response.ok && page.origin === hiagent) return response;
+    if (page.origin === trust) {
+      await response.body?.cancel();
+      throw new HttpError(503, 'aTrust 已建立门户会话，但当前会话仍未获准访问 HiAgent');
+    }
   }
   await response.body?.cancel();
   if (page.origin === school) throw new HttpError(503, '学校会话需要重新认证后才能访问 HiAgent');

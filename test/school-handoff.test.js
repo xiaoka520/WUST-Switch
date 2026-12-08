@@ -7,13 +7,13 @@ const verify = trust + '/controller/v1/public/verify';
 
 function mockReplies(t, replies) {
   const calls = [];
-  t.mock.method(globalThis, 'fetch', async (input, {headers}) => {
+  t.mock.method(globalThis, 'fetch', async (input, {method, headers}) => {
     const url = input.href;
-    calls.push({url, cookie: headers.get('cookie'), referer: headers.get('referer')});
+    calls.push({url, method, csrf: headers.get('x-csrf-token'), cookie: headers.get('cookie'), referer: headers.get('referer')});
     const reply = replies.shift();
     assert.ok(reply, 'unexpected school request');
     assert.equal(url, reply.url);
-    const response = new Response(null, {status: reply.status, headers: reply.headers});
+    const response = new Response(reply.body ?? null, {status: reply.status, headers: reply.headers});
     Object.defineProperty(response, 'url', {value: url});
     return response;
   });
@@ -52,4 +52,35 @@ test('校验链接过期可重新请求应用，额外 aTrust 验证仍需授权
     {url: portal.href, status: 200}
   ]);
   await assert.rejects(openHiAgent(newJar(), {continuation}), {status: 503, message: /aTrust 要求继续验证/});
+});
+
+const configURL = trust + '/passport/v1/public/authConfig?clientType=SDPBrowserClient&platform=Mac&lang=zh-CN&needTicket=1';
+
+test('收到 aTrust 访问校验指令时先执行校验，再恢复 HiAgent', async t => {
+  const callback = link({source: 'auth_cas', nextService: 'auth/accessCheck'});
+  const continuation = trustContinuation(link({t: 'original-ticket'}));
+  const calls = mockReplies(t, [
+    {url: configURL, status: 200, body: JSON.stringify({code: 0, data: {security: {csrfToken: 'fixture-csrf'}}})},
+    {url: trust + '/passport/v1/auth/accessCheck', status: 200,
+      body: JSON.stringify({code: 0, data: {}}), headers: {'Set-Cookie': 'sid=access-granted; Path=/; Secure'}},
+    {url: continuation.href, status: 302, headers: {Location: market}},
+    {url: market, status: 200}
+  ]);
+  assert.equal((await openHiAgent(newJar(), {continuation, referer: callback})).url, market);
+  assert.equal(calls[1].method, 'POST');
+  assert.equal(calls[1].csrf, 'fixture-csrf');
+  assert.equal(calls[2].cookie, 'sid=access-granted');
+});
+
+test('门户仍认为未登录时给出具体状态', async t => {
+  const continuation = trustContinuation(link({t: 'original-ticket'}));
+  const portal = link({dest: '#!/login', t: 'fresh-ticket'});
+  mockReplies(t, [
+    {url: continuation.href, status: 302, headers: {Location: portal.href}},
+    {url: portal.href, status: 200},
+    {url: market, status: 302, headers: {Location: portal.href}},
+    {url: portal.href, status: 200},
+    {url: configURL, status: 200, body: JSON.stringify({code: 0, data: {isLogin: 0}})}
+  ]);
+  await assert.rejects(openHiAgent(newJar(), {continuation}), {status: 503, message: /aTrust 仍将该会话识别为未登录/});
 });
