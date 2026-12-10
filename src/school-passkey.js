@@ -62,7 +62,7 @@ export function createPasskey(options) {
   return {record, credential};
 }
 
-export function assertPasskey(options, record, {userPresent = false} = {}) {
+export function assertPasskey(options, record) {
   const rp = verifyOptions(options, false);
   if (options.userVerification === 'required') {
     throw new HttpError(403, '学校要求核验操作者身份，请使用学校账号登录');
@@ -76,7 +76,7 @@ export function assertPasskey(options, record, {userPresent = false} = {}) {
   try { key = createPrivateKey({key: material, format: 'der', type: 'pkcs8'}); }
   catch { throw new HttpError(503, '网关通行密钥无法读取，请重新登记'); }
   finally { material.fill(0); }
-  const data = authData(rp, userPresent ? 0x01 : 0x00);
+  const data = authData(rp, 0x01 | 0x04); // UP (bit 0) | UV (bit 2)
   const client = clientData('webauthn.get', options);
   return {id: record.id, type: 'public-key', clientExtensionResults: {},
     response: {authenticatorData: b64(data), clientDataJSON: b64(client),

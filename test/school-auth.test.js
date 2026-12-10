@@ -131,9 +131,7 @@ test('通行密钥无需口令即可签名，并遵守学校的身份核验要�
   const clientHash = createHash('sha256').update(Buffer.from(clientDataJSON, 'base64url')).digest();
   const publicKey = createPublicKey(createPrivateKey({key: Buffer.from(record.privateKey, 'base64url'),
     format: 'der', type: 'pkcs8'}));
-  assert.equal(data[32], 0x00);
-  const explicit = assertPasskey(request, record, {userPresent: true});
-  assert.equal(Buffer.from(explicit.response.authenticatorData, 'base64url')[32], 0x01);
+  assert.equal(data[32], 0x05); // UP | UV
   assert.ok(verify('sha256', Buffer.concat([data, clientHash]), publicKey, Buffer.from(signature, 'base64url')));
 });
 
@@ -163,7 +161,7 @@ test('网关重启后能用已登记的通行密钥自动恢复会话', async t 
     } else if (url.href === login && method === 'POST') {
       const assertion = JSON.parse(new URLSearchParams(body).get('responseJson')).credential;
       assert.equal(assertion.id, record.id);
-      assert.equal(Buffer.from(assertion.response.authenticatorData, 'base64url')[32], 0);
+      assert.equal(Buffer.from(assertion.response.authenticatorData, 'base64url')[32], 0x05);
       signed += 1;
       response = redirect(market);
     } else if (url.pathname === '/api/auth/checkLogin') {

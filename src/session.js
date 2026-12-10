@@ -944,7 +944,7 @@ export class SchoolSession {
     const challenge = (await readJSON(response)).result?.request;
     if (!challenge?.requestId) throw new HttpError(502, '学校未返回通行密钥挑战');
     let credential;
-    try { credential = assertPasskey(challenge.publicKeyCredentialRequestOptions, record, {userPresent}); }
+    try { credential = assertPasskey(challenge.publicKeyCredentialRequestOptions, record); }
     catch (error) { error.authRequired = true; throw error; }
     try {
       return await this.#land(pending, await this.#post(pending.jar, pending.url, {...form.fields, username: record.binding.userID,
