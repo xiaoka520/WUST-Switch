@@ -18,6 +18,7 @@ const help = `WUSTSwitch
   status                        查看当前上游与会话状态
   otp [--remove]                导入已有学校 OTP 密钥或移除本地 OTP
   cancel-login                  取消当前学校认证任务
+  cleanup-history [--apply]     预览或删除当前工作区中标题恰为 WUSTSwitch 的旧会话
   logout [--forget-passkey]     退出学校会话，可移除本地通行密钥
   login [--passkey | --password] 学校登录，可选择通行密钥或账密
   passkey                       登录后登记学校通行密钥
@@ -138,7 +139,7 @@ function listen(server, port, host) {
 async function main() {
   const {values, positionals} = parseArgs({allowPositionals: true, options: {
     port: {type: 'string'}, 'web-port': {type: 'string'}, demo: {type: 'boolean'}, stream: {type: 'boolean'}, 'no-stream': {type: 'boolean'},
-    remove: {type: 'boolean'}, 'forget-passkey': {type: 'boolean'}, model: {type: 'string'}, passkey: {type: 'boolean'}, password: {type: 'boolean'}, help: {type: 'boolean', short: 'h'}
+    remove: {type: 'boolean'}, apply: {type: 'boolean'}, 'forget-passkey': {type: 'boolean'}, model: {type: 'string'}, passkey: {type: 'boolean'}, password: {type: 'boolean'}, help: {type: 'boolean', short: 'h'}
   }});
   const [command, ...rest] = positionals;
   if (values.help || !command) return console.log(help);
@@ -270,6 +271,12 @@ async function main() {
     return response;
   };
   if (command === 'status') console.log(JSON.stringify(await (await request('/admin/status')).json(), null, 2));
+  else if (command === 'cleanup-history') {
+    const {matched, deleted, failed} = await requestJSON(request, '/admin/cleanup-history', {apply: Boolean(values.apply)});
+    console.log(values.apply ? '找到 ' + matched + ' 条旧会话，已删除 ' + deleted + ' 条，失败 ' + failed + ' 条。'
+      : '找到 ' + matched + ' 条旧会话。');
+    if (failed) process.exitCode = 1;
+  }
   else if (command === 'otp') {
     if (values.remove) await requestJSON(request, '/admin/otp/forget', {});
     else {

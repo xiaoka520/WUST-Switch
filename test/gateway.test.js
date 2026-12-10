@@ -33,6 +33,7 @@ function browserFixture() {
             Reasoning: {Effort: {Types: ['low', 'high'], DefaultType: 'low'}, Switch: {DefaultType: 'disabled'}}
           }}}], Total: 1},
         CreateConversation: {ConversationInfo: {ConversationID: 'conversation', ProjectList: [{SessionID: 'session'}]}},
+        DeleteConversation: {},
         GetModelUserSettings: {ModelVersionConfiguration: {UserSettings: JSON.stringify([
           {Name: 'max_tokens', Type: 'Int'}, {Name: 'system_prompt', Type: 'Text'},
           {Name: 'reasoning_effort', Show: true, Value: 'low', Options: ['low:低', 'high:高']}
@@ -299,6 +300,100 @@ test('桌面来源兼容只用于本机直连且使用 Bearer 密钥的 OpenAI A
   assert.equal((await fetch(apiBase + '/v1/models', {headers: {...authenticated, ...originHeaders('https://example.test')}})).status, 403);
   assert.equal((await fetch(apiBase + '/anthropic/v1/models', {headers: {...desktop, ...authenticated}})).status, 403);
   assert.equal((await fetch(webBase + '/admin/status', {headers: {...desktop, 'x-ws-admin': 'local-admin'}})).status, 403);
+});
+
+test('旧会话清理仅删除当前工作区的同名记录，先分页读取再删除', async t => {
+  const browser = browserFixture();
+  const history = [
+    {ConversationID: 'legacy-first', ConversationName: 'WUSTSwitch', WorkspaceID: workspace},
+    {ConversationID: 'same-name-other-workspace', ConversationName: 'WUSTSwitch', WorkspaceID: 'other'},
+    {ConversationID: 'temporary', ConversationName: 'WUSTSwitch 临时会话', WorkspaceID: workspace},
+    ...Array.from({length: 17}, (_, i) => ({ConversationID: 'manual-' + i, ConversationName: '手动对话'})),
+    {ConversationID: 'legacy-last', ConversationName: 'WUSTSwitch', WorkspaceID: workspace}
+  ];
+  const actions = [];
+  browser.request = async (path, body) => {
+    assert.equal(body.WorkspaceID, workspace);
+    if (path.includes('Action=ListConversation&')) {
+      const {PageNumber, PageSize} = body.ListOpt;
+      actions.push('list:' + PageNumber);
+      return {Result: {ConversationList: history.slice((PageNumber - 1) * PageSize, PageNumber * PageSize), Total: history.length}};
+    }
+    assert.match(path, /Action=DeleteConversation&/);
+    actions.push('delete:' + body.ConversationID);
+    if (body.ConversationID === 'legacy-last') return {ResponseMetadata: {Error: {Code: 'fixture'}}};
+    return {Result: {}};
+  };
+  const web = gateway({agent: new HiAgent(browser), schoolSession: browser, adminToken: 'local-admin', listener: 'web'});
+  t.after(() => { web.closeAllConnections(); web.close(); });
+  web.listen(0, '127.0.0.1');
+  await once(web, 'listening');
+  const url = 'http://127.0.0.1:' + web.address().port + '/admin/cleanup-history';
+  const post = (apply, headers = {'x-ws-admin': 'local-admin'}) => fetch(url, {method: 'POST',
+    headers: {'Content-Type': 'application/json', ...headers}, body: JSON.stringify({apply})});
+
+  assert.equal((await post(true, {})).status, 401);
+  assert.equal((await post('true')).status, 400);
+  assert.deepEqual(await (await post(false)).json(), {matched: 2, deleted: 0, failed: 0});
+  assert.deepEqual(actions, ['list:1', 'list:2']);
+  actions.length = 0;
+  assert.deepEqual(await (await post(true)).json(), {matched: 2, deleted: 1, failed: 1});
+  assert.deepEqual(actions, ['list:1', 'list:2', 'delete:legacy-first', 'delete:legacy-last']);
+});
+
+test('临时会话在推理完成、超时、取消或准备失败后独立清理', async () => {
+  for (const outcome of ['finish', 'timeout', 'cancel', 'setup-error']) {
+    const browser = browserFixture();
+    const request = browser.request.bind(browser);
+    const client = new AbortController();
+    const cleanup = Promise.withResolvers();
+    const allowCleanup = Promise.withResolvers();
+    let cleanupCalls = 0;
+    let streamClosed = false;
+    browser.request = async (path, body, options) => {
+      const {signal} = options;
+      if (path.includes('Action=DeleteConversation&')) {
+        cleanupCalls++;
+        cleanup.resolve({body, signal, streamClosed});
+        await allowCleanup.promise;
+        return {Result: {}};
+      }
+      if (outcome === 'setup-error' && path.includes('Action=BatchCreateMessages&')) throw new Error('setup failed');
+      if (path.includes('Action=Chat&')) return (async function* () {
+        try {
+          yield 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n';
+          if (outcome === 'timeout') throw new DOMException('expired', 'TimeoutError');
+          signal.throwIfAborted();
+          yield 'data: [DONE]\n\n';
+        } finally { streamClosed = true; }
+      })();
+      return request(path, body, options);
+    };
+
+    const events = new HiAgent(browser).generate({model, history: [{role: 'user', content: 'ping'}]}, client.signal);
+    try {
+      if (outcome === 'setup-error') await assert.rejects(events.next(), /setup failed/);
+      else {
+        assert.deepEqual(await events.next(), {done: false, value: {text: 'partial'}});
+        assert.equal(cleanupCalls, 0);
+        if (outcome === 'timeout') await assert.rejects(events.next(), {status: 504});
+        else if (outcome === 'cancel') {
+          client.abort();
+          await events.return();
+        } else {
+          assert.equal((await events.next()).value.finish, 'stop');
+          assert.equal(cleanupCalls, 0);
+          await events.return();
+        }
+      }
+      assert.equal(cleanupCalls, 1);
+      const deletion = await cleanup.promise;
+      assert.deepEqual(deletion.body, {WorkspaceID: workspace, ConversationID: 'conversation'});
+      assert.equal(deletion.streamClosed, outcome !== 'setup-error');
+      assert.notEqual(deletion.signal, client.signal);
+      assert.equal(deletion.signal.aborted, false);
+    } finally { allowCleanup.resolve(); }
+  }
 });
 
 test('上游突然中断不会被报告成完整回复', async () => {

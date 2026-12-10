@@ -3,6 +3,7 @@ import { HttpError } from './protocol.js';
 import { toolInstruction } from './tool-calls.js';
 
 const abort = signal => signal?.throwIfAborted();
+const legacyConversationName = 'WUSTSwitch';
 
 async function* sse(chunks) {
   let pending = '';
@@ -42,6 +43,8 @@ function usageOf(value) {
 }
 
 export class HiAgent {
+  #cleaningHistory = false;
+
   constructor(session) {
     this.session = session;
   }
@@ -55,6 +58,50 @@ export class HiAgent {
     }
     if (!response?.Result || stream) throw new HttpError(502, 'HiAgent 返回的数据格式无法识别');
     return response.Result;
+  }
+
+  async cleanupHistory({apply = false, signal} = {}) {
+    if (this.#cleaningHistory) throw new HttpError(409, '旧会话正在清理，请稍后重试');
+    this.#cleaningHistory = true;
+    try {
+      const WorkspaceID = await this.session.workspace();
+      const matches = new Set();
+      const pageSize = 20;
+      for (let page = 1; page <= 500; page++) {
+        const {ConversationList, Total} = await this.#rpc('ListConversation',
+          {WorkspaceID, ListOpt: {PageNumber: page, PageSize: pageSize}}, signal);
+        if (ConversationList !== null && !Array.isArray(ConversationList)) {
+          throw new HttpError(502, 'HiAgent 对话列表格式异常');
+        }
+        const list = ConversationList ?? [];
+        for (const item of list) {
+          if (item?.ConversationName === legacyConversationName &&
+              (item.WorkspaceID === undefined || item.WorkspaceID === WorkspaceID) &&
+              typeof item.ConversationID === 'string' && item.ConversationID) {
+            matches.add(item.ConversationID);
+          }
+        }
+        if (Number.isSafeInteger(Total) ? page * pageSize >= Total || !list.length : list.length < pageSize) break;
+        if (page === 500) throw new HttpError(502, 'HiAgent 对话列表超过分页上限');
+      }
+
+      let deleted = 0;
+      let failed = 0;
+      if (apply) {
+        for (const ConversationID of matches) {
+          abort(signal);
+          if (await this.session.workspace() !== WorkspaceID) throw new HttpError(409, 'HiAgent 工作区已改变，清理已停止');
+          try {
+            await this.#rpc('DeleteConversation', {WorkspaceID, ConversationID}, signal);
+            deleted++;
+          } catch {
+            abort(signal);
+            failed++;
+          }
+        }
+      }
+      return {matched: matches.size, deleted, failed};
+    } finally { this.#cleaningHistory = false; }
   }
 
   async models({fresh = false, signal} = {}) {
@@ -104,7 +151,7 @@ export class HiAgent {
     return this.catalog;
   }
 
-  async generate(input, signal) {
+  async *generate(input, signal) {
     const models = await this.models({signal});
     const model = models.find(model => model.id === input.model || model.serviceId === input.model);
     if (!model) throw new HttpError(404, '此模型不在 HiAgent 文本模型列表中');
@@ -123,39 +170,47 @@ export class HiAgent {
 
     const WorkspaceID = await this.session.workspace();
     abort(signal);
-    const created = await this.#rpc('CreateConversation', {WorkspaceID, ConversationName: 'WUSTSwitch',
+    const created = await this.#rpc('CreateConversation', {WorkspaceID, ConversationName: 'WUSTSwitch 临时会话',
       Models: [{ModelServiceID: model.serviceId, ModelName: model.name, PublishSourceType: model.source}]}, signal);
     const ConversationID = created.ConversationInfo?.ConversationID;
-    const SessionID = created.ConversationInfo?.ProjectList?.[0]?.SessionID;
-    if (!ConversationID || !SessionID) throw new HttpError(502, 'HiAgent 未返回可用的模型会话');
-
-    const fields = {system_prompt: systems.length ? systems.join('\n\n') : undefined,
-      max_tokens: input.maxTokens, temperature: input.temperature, top_p: input.topP};
-    const config = Object.entries(fields).filter(([, value]) => value !== undefined);
-    if (config.length || input.reasoningEffort !== undefined) {
-      const target = {WorkspaceID, ConversationID, SessionID, ModelServiceID: model.serviceId};
-      const current = await this.#rpc('GetModelUserSettings', target, signal);
-      const settings = parse(current.ModelVersionConfiguration?.UserSettings ?? '[]');
-      if (!Array.isArray(settings)) throw new HttpError(502, 'HiAgent 模型参数格式异常');
-      for (const [key, value] of config) {
-        const setting = settings.find(parameter => parameter.Name === key);
-        if (!setting) throw new HttpError(400, '此 HiAgent 模型不支持 ' + key);
-        setting.Value = String(value);
+    if (typeof ConversationID !== 'string' || !ConversationID) throw new HttpError(502, 'HiAgent 未返回可用的模型会话');
+    try {
+      abort(signal);
+      const SessionID = created.ConversationInfo?.ProjectList?.[0]?.SessionID;
+      if (!SessionID) throw new HttpError(502, 'HiAgent 未返回可用的模型会话');
+      const fields = {system_prompt: systems.length ? systems.join('\n\n') : undefined,
+        max_tokens: input.maxTokens, temperature: input.temperature, top_p: input.topP};
+      const config = Object.entries(fields).filter(([, value]) => value !== undefined);
+      if (config.length || input.reasoningEffort !== undefined) {
+        const target = {WorkspaceID, ConversationID, SessionID, ModelServiceID: model.serviceId};
+        const current = await this.#rpc('GetModelUserSettings', target, signal);
+        const settings = parse(current.ModelVersionConfiguration?.UserSettings ?? '[]');
+        if (!Array.isArray(settings)) throw new HttpError(502, 'HiAgent 模型参数格式异常');
+        for (const [key, value] of config) {
+          const setting = settings.find(parameter => parameter.Name === key);
+          if (!setting) throw new HttpError(400, '此 HiAgent 模型不支持 ' + key);
+          setting.Value = String(value);
+        }
+        const reasoning = settings.find(parameter => parameter.Name === 'reasoning_effort' && parameter.Show);
+        const supportedEffort = input.reasoningEffort !== undefined && Array.isArray(reasoning?.Options) &&
+          reasoning.Options.some(option => typeof option === 'string' && option.split(':', 1)[0] === input.reasoningEffort);
+        if (supportedEffort) reasoning.Value = input.reasoningEffort;
+        if (config.length || supportedEffort) {
+          await this.#rpc('UpdateModelUserSettings', {...target, UserSettings: JSON.stringify(settings)}, signal);
+        }
       }
-      const reasoning = settings.find(parameter => parameter.Name === 'reasoning_effort' && parameter.Show);
-      const supportedEffort = input.reasoningEffort !== undefined && Array.isArray(reasoning?.Options) &&
-        reasoning.Options.some(option => typeof option === 'string' && option.split(':', 1)[0] === input.reasoningEffort);
-      if (supportedEffort) reasoning.Value = input.reasoningEffort;
-      if (config.length || supportedEffort) {
-        await this.#rpc('UpdateModelUserSettings', {...target, UserSettings: JSON.stringify(settings)}, signal);
-      }
+      const response = await this.#rpc('BatchCreateMessages', {WorkspaceID, ConversationID,
+        MessageList: [{SessionID, ContentType: 'text', Content: content}]}, signal);
+      const MessageID = response.MessageList?.[0]?.MessageID;
+      if (!MessageID) throw new HttpError(502, 'HiAgent 未返回消息 ID');
+      yield* this.#events({SessionID, MessageID, WorkspaceID}, signal);
+    } finally {
+      // The client may have disconnected. Cleanup uses its own deadline after the upstream stream closes.
+      void this.#rpc('DeleteConversation', {WorkspaceID, ConversationID}, AbortSignal.timeout(10_000)).catch(error => {
+        const status = error instanceof HttpError ? '（HTTP ' + error.status + '）' : '';
+        console.warn('[gateway] HiAgent 临时会话清理失败' + status);
+      });
     }
-
-    const response = await this.#rpc('BatchCreateMessages', {WorkspaceID, ConversationID,
-      MessageList: [{SessionID, ContentType: 'text', Content: content}]}, signal);
-    const MessageID = response.MessageList?.[0]?.MessageID;
-    if (!MessageID) throw new HttpError(502, 'HiAgent 未返回消息 ID');
-    return this.#events({SessionID, MessageID, WorkspaceID}, signal);
   }
 
   async *#events(payload, signal) {

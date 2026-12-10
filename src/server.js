@@ -204,6 +204,11 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
         const models = await agent.models({fresh: true, signal});
         return json(response, 200, {models});
       }
+      if (method === 'POST' && path === '/admin/cleanup-history' && adminHash && listener === 'web' && schoolSession) {
+        const {apply} = await readBody(request) ?? {};
+        if (typeof apply !== 'boolean') throw new HttpError(400, '请指定预览或删除旧会话');
+        return json(response, 200, await agent.cleanupHistory({apply, signal}));
+      }
       const actions = {
         '/admin/otp': 'importOTP', '/admin/otp/forget': 'forgetOTP',
         '/admin/login/cancel': 'cancelLogin', '/admin/logout': 'logout',
