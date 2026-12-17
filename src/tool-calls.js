@@ -3,7 +3,7 @@ import { HttpError } from './protocol.js';
 
 const dsml = '｜｜DSML｜｜';
 const dsmlWrappers = [' calls', ' function_calls', ' tool_calls', 'function_calls', 'tool_calls'];
-const wustWrappers = ['wust_tool_calls', 'wust_tool_call', 'wust_tool_call_calls'];
+const wustWrappers = ['wust_tool_calls', 'wust_tool_call', 'wust_tool_call_calls', 'wust_tool_call_result'];
 const markers = [...wustWrappers.map(wrapper => '<' + wrapper + '>'), '<seed:tool_call>', 'seed:tool_call<function',
   ...dsmlWrappers.map(wrapper => '<' + dsml + wrapper + '>')];
 const maxPayload = 512 * 1024;
@@ -76,17 +76,12 @@ function taggedCalls(markup) {
   return calls;
 }
 
-function singularCalls(markup) {
-  const calls = [];
-  const element = /\s*<wust_tool_call>\s*<name>\s*([\w-]{1,64})\s*<\/name>\s*<arguments>\s*([\s\S]*?)\s*<\/arguments>\s*<\/wust_tool_call>\s*/gy;
-  for (let offset = 0; offset < markup.length;) {
-    element.lastIndex = offset;
-    const match = element.exec(markup);
-    if (!match) throw new Error('invalid tool call');
-    calls.push({name: match[1], arguments: JSON.parse(match[2])});
-    offset = element.lastIndex;
-  }
-  return calls;
+function wrappedCall(block) {
+  const match = block.startsWith('<wust_tool_call_result>')
+    ? /^<wust_tool_call_result>\s*<tool_call_name>\s*([\w-]{1,64})\s*<\/tool_call_name>\s*<tool_call_arguments>([\s\S]*?)<\/tool_call_arguments>\s*<\/wust_tool_call_result>$/.exec(block)
+    : /^<wust_tool_call>\s*<name>\s*([\w-]{1,64})\s*<\/name>\s*<arguments>([\s\S]*?)<\/arguments>\s*<\/wust_tool_call>$/.exec(block);
+  if (!match) throw new Error('invalid tool call');
+  return {name: match[1], arguments: JSON.parse(match[2])};
 }
 
 function firstMarker(text) {
@@ -111,7 +106,7 @@ function toolBlocks(markup) {
     const match = /^<(wust_tool_calls?|wust_tool_call_calls)>\s*([\s\S]*?)\s*<\/\1>$/.exec(block);
     if (match?.[2].startsWith('[')) calls.push(...JSON.parse(match[2]));
     else if (match?.[2].startsWith('{')) calls.push(JSON.parse(match[2]));
-    else if (marker === '<wust_tool_call>') calls.push(...singularCalls(block));
+    else if (marker === '<wust_tool_call>' || marker === '<wust_tool_call_result>') calls.push(wrappedCall(block));
     else calls.push(...taggedCalls(block));
     if (calls.length > 16) throw new Error('too many tool calls');
     const rest = pending.slice(next);

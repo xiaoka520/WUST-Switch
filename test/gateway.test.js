@@ -463,3 +463,18 @@ test('整批工具被拒绝后仅纠正一次，保留原始正文，合并用�
   await assert.rejects(run(), /数量超出/);
   assert.equal(attempts, 4);
 });
+
+test('豆包连续输出五个 result 包装的调用时，逐字符分片也只向 DSH 发送结构化调用', async () => {
+  const {toolEvents} = await import('../src/tool-calls.js');
+  const names = ['todo_write', 'glob', 'read', 'read', 'grep'];
+  const tools = new Map(names.map(name => [name, {name, parameters: {type: 'object'}}]));
+  const input = {tools, toolChoice: 'auto', parallelTools: true};
+  const blocks = names.map(name => '<wust_tool_call_result>\n<tool_call_name>' + name +
+    '</tool_call_name>\n<tool_call_arguments>{}</tool_call_arguments>\n</wust_tool_call_result>');
+  const chunks = Array.from('继续演示。' + blocks.join('\n'), text => ({text}));
+  const events = await Array.fromAsync(toolEvents([...chunks, {finish: 'stop'}], input));
+  assert.equal(events.map(event => event.text).join(''), '继续演示。');
+  assert.deepEqual(events.at(-1).toolCalls.map(call => call.function.name), names);
+  const result = '<wust_tool_call_result><output>完成</output></wust_tool_call_result>';
+  await assert.rejects(Array.fromAsync(toolEvents([{text: result}, {finish: 'stop'}], input)), /语法错误/);
+});
