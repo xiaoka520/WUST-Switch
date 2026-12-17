@@ -19,7 +19,9 @@ WS 通过学校的 `/api/aigw/v1/chat/completions` 推理，校外访问同时�
 
 模型目录展示学校已发布的模型。推理时，WS 只复用当前工作区内以 `WS-` 开头、仅绑定目标模型且未绑定路由的模型密钥。密钥由 HiAgent 保存，WS 在内存中读取并核对绑定。切换账号后会重新查询。
 
-默认不创建额外凭据。个人空间需要新模型时，可用 `WS_AUTO_MODEL_KEYS=1 npm start` 启动。Docker Compose 在 `.env` 中设置 `WS_AUTO_MODEL_KEYS=1` 后运行 `docker compose up -d --build`。启用后，持有网关 API 密钥的客户端首次请求某个没有对应密钥的模型时，会触发创建一个持久的单模型密钥。退出 WS 不会删除学校端的模型密钥。
+个人空间默认按需创建模型密钥。仅查看模型目录不会创建密钥。持有网关 API 密钥的客户端首次调用缺少对应密钥的模型时，WS 会在学校端创建一个持久的单模型密钥，后续请求自动复用。退出 WS 不会删除学校端的密钥。
+
+如需关闭自动创建，直接运行时使用 `WS_AUTO_MODEL_KEYS=0 npm start`。Docker Compose 用户可在 `.env` 中设置 `WS_AUTO_MODEL_KEYS=0` 后运行 `docker compose up -d`。关闭后仍可使用已有的匹配密钥。
 
 ### 面板与通行密钥
 
@@ -74,7 +76,7 @@ node src/cli.js check-aksk --test-tools --model Doubao-Seed-2.1-pro-thinking
 | `WS_API_TRACE=1` | 记录异常类型和源码位置，便于排查调用失败 |
 | `WS_STATE_DIR` | 覆盖状态目录 `.wustswitch/` |
 | `WS_CREDENTIAL_KEY_FILE` | 凭据主密钥文件，标准 Base64 编码的 32 字节随机密钥。省略时自动生成，需与状态数据分别保存 |
-| `WS_AUTO_MODEL_KEYS=1` | 在个人空间按需创建单模型专用密钥，默认关闭 |
+| `WS_AUTO_MODEL_KEYS=0` | 关闭个人空间的按需创建功能，默认开启 |
 | `WS_WORKSPACE_ID` | 自动发现失败时指定 HiAgent 工作空间 ID |
 
 ## Docker Compose

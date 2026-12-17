@@ -324,7 +324,7 @@ test('上游 SSE 超时报告 HiAgent 推理超时', async () => {
   await assert.rejects(events.next(), {status: 504, message: 'HiAgent 推理超过等待时间'});
 });
 
-test('按需创建仅限个人空间，两个并发请求只创建一个单模型密钥', async t => {
+test('默认按需创建仅限个人空间，两个并发请求只创建一个单模型密钥', async t => {
   const previous = process.env.WS_AUTO_MODEL_KEYS;
   t.after(() => {
     if (previous === undefined) delete process.env.WS_AUTO_MODEL_KEYS;
@@ -347,7 +347,11 @@ test('按需创建仅限个人空间，两个并发请求只创建一个单模�
   const run = () => Array.fromAsync(agent.generate({model, history: [{role: 'user', content: 'ping'}]}));
   process.env.WS_AUTO_MODEL_KEYS = '0';
   await assert.rejects(run(), /缺少 WS-/);
-  process.env.WS_AUTO_MODEL_KEYS = '1';
+  delete process.env.WS_AUTO_MODEL_KEYS;
+  browser.workspace = async () => 'team-test';
+  await assert.rejects(run(), /仅个人空间/);
+  browser.workspace = async () => workspace;
+  assert.equal(created, 0);
   await Promise.all([run(), run()]);
   assert.equal(created, 1);
 });

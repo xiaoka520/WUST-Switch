@@ -171,8 +171,11 @@ export class HiAgent {
       if (page === 100) throw new HttpError(502, '模型密钥列表超过分页上限');
     }
     if (!ID) {
-      if (process.env.WS_AUTO_MODEL_KEYS !== '1' || !WorkspaceID.startsWith('personal-')) {
-        throw new HttpError(503, '该模型缺少 WS- 前缀的专用密钥，可在个人空间启用 WS_AUTO_MODEL_KEYS=1 按需创建');
+      if (!WorkspaceID.startsWith('personal-')) {
+        throw new HttpError(503, '该模型缺少 WS- 专用密钥，仅个人空间支持自动创建');
+      }
+      if ((process.env.WS_AUTO_MODEL_KEYS || '1') !== '1') {
+        throw new HttpError(503, '该模型缺少 WS- 专用密钥，设置 WS_AUTO_MODEL_KEYS=1 可恢复自动创建');
       }
       ({ID} = await this.#rpc('CreateModelKey', {WorkspaceID, Name: name, ModelIDs: [serviceId]}));
     }
