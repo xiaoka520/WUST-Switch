@@ -1,0 +1,155 @@
+# WUSTSwitch 进阶指南
+
+[返回快速开始](../README.md)
+
+## 命令行（CLI）
+
+```sh
+node src/cli.js admin-token
+node src/cli.js login
+node src/cli.js status
+node src/cli.js cancel-login
+# 按需导入已在学校绑定的 OTP
+node src/cli.js otp
+node src/cli.js key
+node src/cli.js models
+node src/cli.js chat --model Doubao-Seed-2.1-pro-thinking '请只回复 OK'
+```
+
+## 学校登录与续期
+
+在交互终端运行 `login` 可直接输入学校账号、密码和二次验证码。`passkey` 引导完成学校通行密钥登记，登记后网关会尝试用它自动续期。`login --passkey` 可直接登录，无需设置或输入网关口令。学校要求额外身份验证时，在交互终端或面板按提示完成。旧版软件密钥优先通过学校个人中心的设备归属核对迁移。若已有记录保存了 HiAgent 工作空间，首次通行密钥登录会以其中的用户 ID 为预期身份，确认一致后完成绑定。缺少可核对身份的旧密钥会提示重新登记。网关将通行密钥和学校 Cookie 以 AES-256-GCM 加密后保存，文件权限为 `0600`。主密钥自动生成于状态目录旁的 `.wustswitch.credentials-key`，也可用 `WS_CREDENTIAL_KEY_FILE` 指定独立文件，启动和续期均无需输入保护口令。只有学校会话通过校验后，`key` 才生成或显示网关 API 密钥。CLI 与面板共用同一个会话和 API 密钥。
+
+续期完成后会核对 HiAgent 用户 ID。显式登录其他账号时，会清理旧账号已绑定的本地通行密钥和 OTP。面板及 `status` 分别显示 CAS、aTrust 和 HiAgent 状态，业务服务故障保留学校凭据并按间隔重试。账密、滑块、二次验证及通行密钥登记任务具有有效期，可用面板「取消认证」或 `cancel-login` 取消。
+
+`logout` 退出学校会话并暂停后台自动登录，重启后仍保持退出状态。`login --passkey` 可重新启用。`logout --forget-passkey` 还会移除本地通行密钥和 OTP，学校端的设备登记可在个人中心管理。
+
+已有学校 OTP 可在面板或 `otp` 命令导入，需验证器中的六位动态码，并经学校个人中心确认后才加密保存。通行密钥登录遇到同账号的 OTP 二次验证时，网关最多尝试当前及前后一个时间步，失败后保留人工验证入口。`otp --remove` 移除本地 OTP。首次绑定 OTP 可在学校个人中心完成。
+
+## 模型专用密钥
+
+WS 通过学校的 `/api/aigw/v1/chat/completions` 推理，校外访问同时使用学校登录会话。客户端继续使用网关生成的 API 密钥。学校账号 AK/SK 只用于可选诊断，无需配置在网关中。
+
+模型目录展示学校已发布的模型。推理时，WS 只复用当前工作区内以 `WS-` 开头、仅绑定目标模型且未绑定路由的模型密钥。密钥由 HiAgent 保存，WS 在内存中读取并核对绑定。切换账号后会重新查询。
+
+个人空间默认按需创建模型密钥。仅查看模型目录不会创建密钥。持有网关 API 密钥的客户端首次调用缺少对应密钥的模型时，WS 会在学校端创建一个持久的单模型密钥，后续请求自动复用。退出 WS 不会删除学校端的密钥。
+
+如需关闭自动创建，直接运行时使用 `WS_AUTO_MODEL_KEYS=0 npm start`。Docker Compose 用户可在 `.env` 中设置 `WS_AUTO_MODEL_KEYS=0` 后运行 `docker compose up -d`。关闭后仍可使用已有的匹配密钥。
+
+### 面板与通行密钥
+
+面板默认仅本机可访问。直接运行时，解锁面板后可在「连接管理」切换「允许局域网访问面板」。设置立即生效并在重启后保留。开启后，其他设备可打开 `http://<宿主机地址>:8766/`。也可用 `WS_WEB_BIND_HOST` 在启动时指定监听地址。显式设置该变量时，以启动配置为准。
+
+如需登记学校通行密钥，请登录后点「登记通行密钥」，完成学校要求的验证码。名称为 `WS` 加六位编码。网关先复用现有学校会话；需要重新认证时，优先使用与当前账号绑定的通行密钥静默登录。学校要求操作者核验或额外验证时，面板显示具体状态并允许人工继续。
+
+## 环境变量
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `WS_API_PORT` / `WS_API_BIND_HOST` | 模型 API 端口和监听地址，默认 `127.0.0.1:8765` |
+| `WS_WEB_PORT` / `WS_WEB_BIND_HOST` | 直接运行时的 Web UI 端口和监听地址，默认 `127.0.0.1:8766` |
+| `WS_API_ORIGIN` | 面板展示的 API 地址，可填 API 的 HTTPS 反代地址，例如 `https://api.example.com` |
+| `WS_AUTH_TRACE=1` | 记录脱敏的学校认证跳转，仅含站点、路径、状态码、固定指令和 Cookie 数量 |
+| `WS_API_TRACE=1` | 记录异常类型和源码位置，便于排查调用失败 |
+| `WS_STATE_DIR` | 覆盖状态目录 `.wustswitch/` |
+| `WS_CREDENTIAL_KEY_FILE` | 凭据主密钥文件，标准 Base64 编码的 32 字节随机密钥。省略时自动生成，需与状态数据分别保存 |
+| `WS_MAX_BODY_MIB` | 单次模型请求大小上限，默认 256 MiB，可设置为 1 至 256 的整数。管理接口仍为 8 MiB |
+| `WS_AUTO_MODEL_KEYS=0` | 关闭个人空间的按需创建功能，默认开启 |
+| `WS_WORKSPACE_ID` | 自动发现失败时指定 HiAgent 工作空间 ID |
+
+## Docker Compose
+
+```sh
+docker compose up -d --build
+docker compose exec -T wustswitch node src/cli.js admin-token
+```
+
+在 Docker 宿主机打开 [Web 面板](http://127.0.0.1:8766/)，输入上面查到的管理令牌并完成学校登录。之后在面板生成 API 密钥，也可运行 CLI。
+
+```sh
+docker compose exec -T wustswitch node src/cli.js key
+docker compose exec -T wustswitch node src/cli.js models
+```
+
+### 局域网访问
+
+如果服务运行在飞牛或其他 NAS 上，请先查到它的局域网 IP。下面以 `192.168.1.20` 为例，操作时换成自己的地址。
+
+1. 在 `compose.yaml` 同一目录新建或编辑 `.env`，加入以下两行。只需要远程聊天时，仅设置第二行即可。
+
+   ```dotenv
+   WS_WEB_PUBLISH_HOST=192.168.1.20
+   WS_API_PUBLISH_HOST=192.168.1.20
+   ```
+
+2. 在该目录运行 `docker compose up -d --build`，再运行 `docker compose exec -T wustswitch node src/cli.js admin-token` 获取面板管理令牌。
+3. 在同一局域网的电脑上打开 `http://192.168.1.20:8766/`，按[快速开始](../README.md#2-登录学校账号)登录。OpenAI 兼容客户端填写 `http://192.168.1.20:8765/v1`。
+
+默认两个端口都只允许本机连接。如有端口冲突，可在 `.env` 用 `WS_WEB_HOST_PORT` 和 `WS_API_HOST_PORT` 分别修改面板和 API 的端口。只在可信局域网中使用 HTTP，不要直接将这两个端口暴露到公网。
+
+### 反向代理与备份
+
+使用 HTTPS 反向代理时，设置 `WS_API_ORIGIN` 为客户端访问的 API 根地址，例如 `https://api.example.com`。
+
+Web UI 经过公网访问时，请通过保留原始 Host 的 HTTPS 反向代理打开，学校账密与管理令牌均经该面板提交。命名卷 `wustswitch-data` 保存加密的学校会话、通行密钥和 OTP，以及面板管理令牌和模型 API 密钥。独立命名卷 `wustswitch-credentials` 保存凭据主密钥。备份和恢复时需要同时保留这两个卷，并分别管理。也可将独立管理的主密钥挂载到 `/credentials/master-key`。已有明文学校凭据会自动迁移加密。
+
+排查 CAS 或 aTrust 登录时，可在部署目录运行 `WS_AUTH_TRACE=1 docker compose up -d --build`，重现后用 `docker compose logs wustswitch | grep '\[school-auth\]'` 查看脱敏跳转记录。
+
+## API
+
+| 客户端 | 文本生成 | 模型列表 | 密钥请求头 |
+| --- | --- | --- | --- |
+| OpenAI | `POST /v1/chat/completions` | `GET /v1/models` | `Authorization: Bearer <key>` |
+| Anthropic | `POST /v1/messages` | `GET /v1/models`，附 `anthropic-version` | `x-api-key` |
+| Gemini | `POST /v1beta/models/{model}:generateContent` 或 `streamGenerateContent?alt=sse` | `GET /v1beta/models` | `x-goog-api-key` |
+
+OpenAI 和 Anthropic 默认返回 SSE，显式传 `"stream": false` 时返回完整 JSON。Gemini 由 `generateContent` 和 `streamGenerateContent` 路径选择响应方式。CLI `chat` 默认流式输出，可用 `--no-stream` 一次性输出。OpenAI 可在 `stream_options` 请求流结束用量。Anthropic 流开始时上游尚未提供输入用量，最终的 `message_delta` 会补上上游返回的 token 统计。Anthropic 还可用明确区分协议的 `/anthropic/v1/models` 和 `/anthropic/v1/messages`。
+
+网关等待 HiAgent 推理响应和后续数据的空闲上限为 120 秒。每次收到上游数据后重新开始计时。
+
+WS 将系统提示、多轮对话、工具定义、调用 ID 和工具结果按结构化消息发送到学校模型网关。客户端保存历史。网关不再创建体验中心会话，也不会把正文中的 XML 转成工具调用。旧版本留下的 `WUSTSwitch` 同名会话可用 `node src/cli.js cleanup-history` 预览，添加 `--apply` 会删除所有匹配的会话，包括手工创建的同名会话。
+
+三种协议均支持函数工具、流式与非流式回复，以及用户消息中的 Base64 图片。OpenAI 使用 `image_url` 的 data URL，Anthropic 使用 `image.source`，Gemini 使用 `inlineData`。模型请求体默认上限为 256 MiB，包含 Base64 编码开销。当前不支持远程图片 URL、音视频和 OpenAI Responses。停止序列在网关输出端截断。OpenAI 的思考增量通过 `reasoning_content` 单独返回。
+
+在 DeepSeek Harness 中用 `openai-completions` 导入，Base URL 填 API 地址加 `/v1`。OpenAI 接口支持已声明的函数工具、`tool_choice` 和 `role: tool` 回传，流式和非流式响应都可返回 `tool_calls`。网关转接模型的调用，终端命令由 DSH 按其权限和审批规则执行。`reasoning_effort` 会映射到模型列出的同名等级，其余情况使用模型默认值。
+
+OpenAI 格式的模型列表提供 `supported_reasoning_efforts`、`default_reasoning_effort` 和 `reasoning_enabled_by_default` 扩展字段。客户端可以用 `supported_reasoning_efforts` 生成等级选项，再通过聊天请求里的 `reasoning_effort` 提交选择。字段缺失表示 HiAgent 目录未提供该项。支持等级的模型也会通过 `supported_parameters` 声明 `reasoning_effort`，供 Chatbox 等客户端识别推理能力。
+
+### 上下文实测
+
+网页模型体验将输入计数上限写为 **16,384 token**。真实 HiAgent 对 DeepSeek-V4.1-Flash 的直接请求返回 **19,576 个输入 token** 并正常输出，证明该网页数字低于后端可处理的长度。下表是 HiAgent 模型元数据中的登记值，完整上下文窗口未逐个压测。
+
+| 模型 | 登记上下文 | 登记最大输出 |
+| --- | ---: | ---: |
+| DeepSeek-V4-Pro、DeepSeek-V4.1-Flash | 1,024,000 | 384,000 |
+| Doubao-Seed-2.1-pro、2.1-pro-thinking、2.1-lite | 1,024,000 | 256,000 |
+| Doubao-1.5-pro-32k | 128,000 | 32,768 |
+| Doubao-Seed-2.0-mini | 256,000 | 102,400 |
+
+## 检查 AK/SK 与学校登录的兼容性
+
+在已登录的实例上运行 `node src/cli.js check-aksk`，Docker 使用 `docker compose exec wustswitch node src/cli.js check-aksk`。命令先用 WS 已保存的学校会话查询模型广场，再提示隐藏输入 HiAgent 账号中心的 AccessKey ID 和 Secret。第二次请求使用同一会话并添加签名。密钥不落盘，不更改网关的日常登录和推理方式。会话过期时先在 WS 中刷新或登录。
+
+两次都请求 `/api/aigw` 的 `ListModelByPublic`，按[平台调用示例](https://hiagent.wust.edu.cn/platform/doc/api-sdk/api/hiagent-api-call-examples)使用默认租户参数 `X-Account-Id=1000000000`，比较模型广场全部类别首页的服务 ID（最多 30 条）。`/v1/models` 只列文本生成模型。两次查询都成功只能说明允许同时携带这两种凭据，无法验证 AK/SK 能否独立登录或服务端是否校验了签名。
+
+**旧体验中心的对照诊断**会在个人空间创建一个临时对话，消耗一次推理用量，并在结束时尝试清理该对话。
+
+```sh
+node src/cli.js check-aksk --test-tools --model Doubao-Seed-2.1-pro-thinking
+```
+
+命令只将随机函数名写入签名 `Chat` 请求的 `tools` 和 `tool_choice`。它直接检查 SSE 中的 `delta.tool_calls`，不向模型注入工具提示、不解析 XML、不执行工具。退出码 0 表示调用名称和参数都正确，2 表示完整推理没有产生符合要求的调用，1 表示请求或验证出错。此命令只验证旧体验中心的 Chat 接口，结果不代表网关的原生推理能力。详见[个人空间实测记录](hiagent-tools.md)。
+
+## 本地演示与验证
+
+```sh
+node src/cli.js serve --demo
+# 在另一个终端运行下列命令
+node src/cli.js key
+node src/cli.js chat --model demo-chat '你好'
+npm test
+```
+
+演示模式使用本地固定模型，不接入校园平台。测试以 Safari 中验证过的 HiAgent 请求及 SSE 结构为基础，覆盖三种 API、token 元数据、鉴权、跨站拒绝、流式结束和上游中断。
+
+参考：[HiAgent 模型广场](https://hiagent.wust.edu.cn/product/maas/model-market) · [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) · [Anthropic Streaming Messages](https://platform.claude.com/docs/en/build-with-claude/streaming) · [Gemini GenerateContent](https://ai.google.dev/api/generate-content)

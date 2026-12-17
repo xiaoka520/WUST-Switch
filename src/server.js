@@ -23,18 +23,18 @@ function hash(value) {
   return createHash('sha256').update(value).digest();
 }
 
-async function readBody(request) {
+async function readBody(request, limitMiB = 8) {
   if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
     throw new HttpError(400, '请求体须为 application/json');
   }
-  const limit = 8 * 1024 * 1024;
+  const limit = limitMiB * 1024 * 1024;
   const chunks = [];
   let bytes = 0;
   for await (const chunk of request.iterator({destroyOnReturn: false})) {
     bytes += chunk.length;
     if (bytes > limit) {
       request.resume();
-      throw new HttpError(413, '请求体超过 8 MiB');
+      throw new HttpError(413, `请求体超过 ${limitMiB} MiB，请减少图片或历史消息`);
     }
     chunks.push(chunk);
   }
@@ -122,6 +122,10 @@ function formatError(response, format, status, message) {
 
 export function gateway({agent, schoolSession, key, keys, adminToken, label, listener = 'api', apiOrigin, apiPublicPort,
   webAccess, setWebAccess}) {
+  const maxBodyMiB = Number(process.env.WS_MAX_BODY_MIB || 256);
+  if (!Number.isSafeInteger(maxBodyMiB) || maxBodyMiB < 1 || maxBodyMiB > 256) {
+    throw new Error('WS_MAX_BODY_MIB 必须是 1 到 256 的整数');
+  }
   const upstream = schoolSession;
   const adminHash = adminToken && hash(adminToken);
   const webSession = adminToken && createHmac('sha256', adminToken).update('wustswitch-web-session').digest('base64url');
@@ -236,7 +240,7 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
         try { routeModel = match ? decodeURIComponent(match[1]) : undefined; }
         catch { throw new HttpError(400, '模型标识格式无效'); }
         const routeStream = match?.[2] === 'streamGenerateContent';
-        const input = normalize(format, await readBody(request), routeModel, routeStream);
+        const input = normalize(format, await readBody(request, maxBodyMiB), routeModel, routeStream);
         const result = output(format, input.model);
         const iterator = withStops(await agent.generate(input, signal), input.stop)[Symbol.asyncIterator]();
         try {

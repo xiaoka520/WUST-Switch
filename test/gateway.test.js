@@ -368,3 +368,28 @@ test('三种协议的图片统一转换为原生 data URL', async () => {
   ];
   for (const input of inputs) assert.equal(input.history[0].content[0].image_url.url, part.image_url.url);
 });
+
+test('模型请求默认允许超过 32 MiB，配置超限时返回 413', async t => {
+  const previous = process.env.WS_MAX_BODY_MIB;
+  t.after(() => {
+    if (previous === undefined) delete process.env.WS_MAX_BODY_MIB;
+    else process.env.WS_MAX_BODY_MIB = previous;
+  });
+  const agent = {async *generate() { yield {text: 'ok'}; yield {finish: 'stop'}; }};
+  async function send(size) {
+    const api = gateway({agent, key});
+    t.after(() => { api.closeAllConnections(); api.close(); });
+    api.listen(0, '127.0.0.1');
+    await once(api, 'listening');
+    return fetch('http://127.0.0.1:' + api.address().port + '/v1/chat/completions', {
+      method: 'POST', headers: {Authorization: 'Bearer ' + key, 'Content-Type': 'application/json'},
+      body: JSON.stringify({model, stream: false, messages: [{role: 'user', content: 'a'.repeat(size)}]})
+    });
+  }
+  delete process.env.WS_MAX_BODY_MIB;
+  assert.equal((await send(32 * 1024 * 1024)).status, 200);
+  process.env.WS_MAX_BODY_MIB = '1';
+  const rejected = await send(1024 * 1024);
+  assert.equal(rejected.status, 413);
+  assert.match((await rejected.json()).error.message, /1 MiB/);
+});
