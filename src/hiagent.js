@@ -38,7 +38,10 @@ function parse(value) {
 
 function usageOf(value) {
   if (Number.isSafeInteger(value?.prompt_tokens) && Number.isSafeInteger(value?.completion_tokens)) {
-    return {input: value.prompt_tokens, output: value.completion_tokens};
+    const count = n => Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+    return {input: value.prompt_tokens, output: value.completion_tokens, raw: {...value, total_tokens: value.total_tokens ?? value.prompt_tokens + value.completion_tokens},
+      cached: count(value.prompt_tokens_details?.cached_tokens ?? value.cache_read_input_tokens),
+      created: count(value.cache_creation_input_tokens), thoughts: count(value.completion_tokens_details?.reasoning_tokens)};
   }
 }
 
@@ -144,6 +147,7 @@ export class HiAgent {
         context: tokens?.ContextTokens || undefined,
         output: tokens?.MaxTokens?.Max || undefined,
         multimodalInputs,
+        toolCall: Array.isArray(features) && features.includes('tool-call') || llm?.ToolCall?.Streaming?.Enabled === true,
         reasoningEfforts: efforts.length ? efforts : undefined,
         defaultReasoningEffort: efforts.includes(effort?.DefaultType) ? effort.DefaultType : undefined,
         reasoningEnabledByDefault: ['enabled', 'disabled'].includes(defaultSwitch) ? defaultSwitch === 'enabled' : undefined
@@ -204,15 +208,15 @@ export class HiAgent {
     }
     const modelKey = await this.#pendingKeys.get(slot);
     abort(signal);
-    const payload = {model: model.serviceId, messages: input.history, stream: true,
+    const payload = {...input.options, model: model.serviceId, messages: input.history, stream: true,
       max_tokens: input.maxTokens, temperature: input.temperature, top_p: input.topP,
-      reasoning_effort: model.reasoningEfforts?.includes(input.reasoningEffort) ? input.reasoningEffort : undefined};
+      reasoning_effort: input.reasoningEffort ?? input.options?.reasoning_effort};
     if (input.tools?.size) {
       payload.tools = Array.from(input.tools.values(), fn => ({type: 'function', function: fn}));
       if (input.toolChoice !== 'auto') payload.tool_choice = input.toolChoice;
       if (input.parallelTools === false) payload.parallel_tool_calls = false;
     }
-    if (input.includeUsage) payload.stream_options = {include_usage: true};
+    if (input.includeUsage || !input.stream || input.format !== 'openai') payload.stream_options = {include_usage: true};
     const stream = await this.session.request('/api/aigw/v1/chat/completions', payload,
       {signal, stream: true, retryOnRenewal: true, workspace, modelKey});
     if (!stream?.[Symbol.asyncIterator]) throw new HttpError(502, 'HiAgent 未返回推理流');

@@ -253,7 +253,8 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
           let combined = '', reasoning = '';
           for (; !next.done; next = await iterator.next()) {
             const event = next.value;
-            if (event.reasoning && format === 'openai') {
+            if (event.toolDelta) await writeFrame(response, result.toolDelta(event.toolDelta), signal);
+            if (event.reasoning && (format === 'openai' || input.includeThoughts)) {
               if (input.stream) await writeFrame(response, result.reasoning(event.reasoning), signal);
               else reasoning += event.reasoning;
             }
@@ -288,6 +289,7 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
         console.info('[gateway] ' + JSON.stringify({event: 'request_failed', type: error?.name,
           cause: typeof cause === 'string' && /^[A-Z_]{2,40}$/.test(cause) ? cause : undefined, frames: frames.slice(0, 4)}));
       }
+      if (!response.headersSent && error?.retryAfter) response.setHeader('Retry-After', error.retryAfter);
       formatError(response, format, status, error instanceof HttpError ? error.message : '模型网关暂不可用');
     }
   });

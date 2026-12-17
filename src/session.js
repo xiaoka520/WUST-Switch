@@ -759,7 +759,8 @@ export class SchoolSession {
     };
     let response = await send();
     if ([301, 302, 303, 307, 308].includes(response.status) ||
-        (!options.modelKey && [401, 403].includes(response.status)) || response.headers.get('content-type')?.includes('text/html')) {
+        (!options.modelKey && [401, 403].includes(response.status)) ||
+        (response.status !== 429 && response.headers.get('content-type')?.includes('text/html'))) {
       await response.body?.cancel();
       this.#layers.hiagent = 'required';
       this.status = 'restoring';
@@ -767,13 +768,13 @@ export class SchoolSession {
       if (!renewed || !retryOnRenewal) throw new HttpError(503, this.#lastError?.message ?? '会话已续期，请重试当前请求');
       response = await send();
     }
+    if (options.modelKey && [400, 413, 422, 429].includes(response.status)) {
+      throw await inferenceError(response);
+    }
     if (!response.ok) {
       await response.body?.cancel();
       if (options.modelKey && [401, 403].includes(response.status)) {
         throw new HttpError(502, 'HiAgent 拒绝模型密钥，请检查当前空间的模型授权');
-      }
-      if (options.modelKey && [400, 413, 422].includes(response.status)) {
-        throw new HttpError(response.status, 'HiAgent 不接受此次推理参数，请检查模型能力、工具定义和上下文长度');
       }
       const error = new HttpError(response.status === 429 ? 429 : 502, 'HiAgent 拒绝模型请求（HTTP ' + response.status + '）');
       this.#failure(error, 'hiagent');
@@ -975,4 +976,39 @@ export class SchoolSession {
       throw error;
     }
   }
+}
+
+// Never forward free-form upstream errors. They may echo prompts, keys or account IDs.
+export async function inferenceError(response) {
+  const limited = response.status === 429;
+  const retry = response.headers.get('retry-after');
+  let detail = '';
+  try {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      if ((size += chunk.length) > 16384) break;
+      chunks.push(chunk);
+    }
+    const data = JSON.parse(Buffer.concat(chunks).toString());
+    const error = data?.error ?? data;
+    const info = [error?.code, error?.type, error?.message].filter(v => typeof v === 'string').join(' ');
+    const rules = limited ? [
+      [/quota|余额|配额|额度/i, '可用额度不足'], [/concurr|并发/i, '并发请求超限'],
+      [/\btpm\b|tokens?[ _-]*per[ _-]*minute/i, '每分钟 Token 数超限'],
+      [/\brpm\b|requests?[ _-]*per[ _-]*minute/i, '每分钟请求数超限']
+    ] : [
+      [/context_length|context window|上下文/i, '上下文超限'],
+      [/response_format|json_schema/i, '请检查结构化输出设置'],
+      [/thinking|reasoning_effort/i, '请检查思考设置'],
+      [/tool_choice|tools|function.call/i, '请检查工具定义']
+    ];
+    detail = rules.find(([pattern]) => pattern.test(info))?.[1] ?? '';
+  } catch { /* A non-JSON error still has a useful HTTP status. */ }
+  const message = limited ? 'HiAgent 拒绝模型请求（HTTP 429）' : 'HiAgent 不接受此次推理参数';
+  const error = new HttpError(response.status, message + (detail ? '，' + detail : ''));
+  if (limited && retry && (/^\d{1,10}$/.test(retry) || new Date(retry).toUTCString() === retry && Number.isFinite(Date.parse(retry)))) {
+    error.retryAfter = retry;
+  }
+  return error;
 }

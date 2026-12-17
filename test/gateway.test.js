@@ -22,14 +22,14 @@ function browserFixture() {
         return (async function* () {
           yield 'event:message\r\ndata:{"choices":[{"delta":{"content":"你';
           yield '好！"}}]}\r\n\r\nevent:message\ndata:{"choices":[{"delta":{"content":"再见"}}]}\n\n';
-          yield 'event:message\ndata:{"usage":{"prompt_tokens":9,"completion_tokens":5}}\n\n';
+          yield 'event:message\ndata:{"usage":{"prompt_tokens":9,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":2},"completion_tokens_details":{"reasoning_tokens":1}}}\n\n';
           yield 'event:message\ndata:[DONE]\n\n';
         })();
       }
       const payload = {
         ListModelByPublic: {Items: [{ID: 'native-model-id', Name: model, Type: 'text-generation',
           Provider: 'volcengine', PublishSourceType: 'external', Property: {LLM: {
-            API: {Chat: {Features: ['vision', 'vision-video', 'audio', 'reasoning-effort']}},
+            API: {Chat: {Features: ['vision', 'vision-video', 'audio', 'reasoning-effort', 'tool-call']}},
             Token: {ContextTokens: 1_024_000, MaxTokens: {Max: 384_000}},
             Reasoning: {Effort: {Types: ['low', 'high'], DefaultType: 'low'}, Switch: {DefaultType: 'disabled'}}
           }}}], Total: 1},
@@ -82,13 +82,18 @@ test('HiAgent 网关通过三种协议处理模型目录、文本和 SSE', async
   assert.deepEqual(discovered.supported_reasoning_efforts, ['low', 'high']);
   assert.equal(discovered.default_reasoning_effort, 'low');
   assert.equal(discovered.reasoning_enabled_by_default, false);
-  assert.deepEqual(discovered.architecture.input_modalities, ['text', 'image']);
+  assert.deepEqual(discovered.architecture.input_modalities, ['text', 'image', 'video', 'audio']);
+  assert.equal(discovered.context_length, 1_024_000);
+  assert.equal(discovered.max_output_tokens, 384_000);
+  assert.ok(discovered.supported_parameters.includes('tools'));
   assert.ok(discovered.supported_parameters.includes('reasoning_effort'));
   assert.equal((await (await request('/anthropic/v1/models')).json()).data[0].type, 'model');
   assert.equal((await (await request('/v1beta/models')).json()).models[0].name, 'models/' + model);
 
   const input = {model, messages: [{role: 'system', content: '简短回答'}, {role: 'user', content: '你好'}]};
   const ordinary = await (await request('/v1/chat/completions', {...input, stream: false, max_completion_tokens: 32, stop: ['！再']})).json();
+  assert.equal(ordinary.usage.prompt_tokens_details.cached_tokens, 2);
+  assert.equal(ordinary.usage.completion_tokens_details.reasoning_tokens, 1);
   assert.equal(ordinary.choices[0].message.content, '你好');
   const update = commands.find(command => command.action === 'Chat');
   assert.equal(update.body.model, 'native-model-id');
@@ -106,11 +111,14 @@ test('HiAgent 网关通过三种协议处理模型目录、文本和 SSE', async
   assert.match(openFrames, /data: \[DONE\]/);
   const lastUpdate = commands.filter(command => command.action === 'Chat').at(-1);
   assert.equal(lastUpdate.body.reasoning_effort, 'high');
-  const unsupportedEffort = await request('/v1/chat/completions', {...input, reasoning_effort: 'medium'});
+  const response_format = {type: 'json_schema', json_schema: {name: 'test', schema: {type: 'object'}}};
+  const unsupportedEffort = await request('/v1/chat/completions', {...input, reasoning_effort: 'medium', response_format, seed: 7});
   assert.equal(unsupportedEffort.status, 200);
   await unsupportedEffort.text();
   const fallback = commands.filter(command => command.action === 'Chat').at(-1);
-  assert.equal(fallback.body.reasoning_effort, undefined);
+  assert.equal(fallback.body.reasoning_effort, 'medium');
+  assert.deepEqual(fallback.body.response_format, response_format);
+  assert.equal(fallback.body.seed, 7);
 
   const anth = {model, messages: [{role: 'user', content: [{type: 'text', text: '你好'}]}], max_tokens: 64};
   const anthHeaders = {'x-api-key': key, 'anthropic-version': '2023-06-01'};
@@ -392,4 +400,66 @@ test('模型请求默认允许超过 32 MiB，配置超限时返回 413', async 
   const rejected = await send(1024 * 1024);
   assert.equal(rejected.status, 413);
   assert.match((await rejected.json()).error.message, /1 MiB/);
+});
+
+test('跨协议思考控制、结构化输出和多模态消息', async () => {
+  const {normalize} = await import('../src/protocol.js');
+  const url = 'https://example.org/image.png';
+  const schema = {type: 'object'};
+  const a = normalize('anthropic', {model, max_tokens: 1024, thinking: {type: 'adaptive'},
+    output_config: {effort: 'high', format: {type: 'json_schema', schema}},
+    messages: [{role: 'user', content: [{type: 'image', source: {type: 'url', url}}]}]});
+  assert.equal(a.history[0].content[0].image_url.url, url);
+  assert.deepEqual(a.options.thinking, {type: 'auto'});
+  assert.equal(a.options.reasoning_effort, 'high');
+  assert.deepEqual(a.options.response_format.json_schema.schema, schema);
+  const g = normalize('gemini', {contents: [{role: 'user', parts: [{text: 'test'}]}],
+    generationConfig: {responseMimeType: 'application/json', thinkingConfig: {thinkingBudget: 0}}}, model, false);
+  assert.equal(g.options.thinking.type, 'disabled');
+  assert.equal(g.options.response_format.type, 'json_object');
+  const content = [{type: 'video_url', video_url: {url: 'https://example.org/clip.mp4', fps: 1}},
+    {type: 'input_audio', input_audio: {format: 'wav', data: 'YQ=='}}];
+  const chat = parts => normalize('openai', {model, messages: [{role: 'user', content: parts}]});
+  assert.deepEqual(chat(content).history[0].content, content);
+  assert.throws(() => chat([{type: 'image_url', image_url: {url: 'file:///tmp/image.png'}}]));
+});
+
+test('强制工具、必填参数、分片和严格模式', async () => {
+  const {nativeEvents} = await import('../src/tool-calls.js');
+  const fn = {name: 'read', parameters: {type: 'object', required: ['path'], properties: {path: {type: 'string'}}}};
+  const input = {format: 'openai', stream: true, toolChoice: 'required', tools: new Map([['read', fn]])};
+  const feed = (...args) => Array.fromAsync(nativeEvents([...args.map((part, index) => ({toolDelta: [
+    index ? {index: 0, function: {arguments: part}} : {index: 0, id: 'call', function: {name: 'read', arguments: part}}
+  ]})), {finish: 'stop'}], input));
+  await assert.rejects(feed(), /未返回要求/);
+  await assert.rejects(feed('{}'), /参数与声明不符/);
+  await assert.rejects(feed('{"path":1}'), /参数与声明不符/);
+  const events = await feed('{"path":', '"a"}');
+  assert.equal(events.filter(e => e.toolDelta).length, 2);
+  assert.equal(events.at(-1).toolCalls, undefined);
+  fn.strict = true;
+  const buffered = await feed('{"path":', '"a"}');
+  assert.equal(buffered.length, 1);
+  assert.equal(buffered[0].toolCalls[0].function.arguments, '{"path":"a"}');
+});
+
+test('限流分类与 Retry-After 透传，不回显上游私密文本', async t => {
+  const {inferenceError} = await import('../src/session.js');
+  const agent = {async *generate() {
+    throw await inferenceError(Response.json({error: {message: 'TPM limit: private-data'}},
+      {status: 429, headers: {'Retry-After': '30'}}));
+  }};
+  const server = gateway({agent, key});
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const response = await fetch('http://127.0.0.1:' + server.address().port + '/v1/chat/completions', {
+    method: 'POST', headers: {Authorization: 'Bearer ' + key, 'Content-Type': 'application/json'},
+    body: JSON.stringify({model, messages: [{role: 'user', content: 'test'}]})
+  });
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('retry-after'), '30');
+  const body = await response.text();
+  assert.match(body, /每分钟 Token/);
+  assert.doesNotMatch(body, /private-data/);
 });

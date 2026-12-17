@@ -109,9 +109,25 @@ OpenAI 和 Anthropic 默认返回 SSE，显式传 `"stream": false` 时返回完
 
 WS 将系统提示、多轮对话、工具定义、调用 ID 和工具结果按结构化消息发送到学校模型网关。客户端保存历史。网关不再创建体验中心会话，也不会把正文中的 XML 转成工具调用。旧版本留下的 `WUSTSwitch` 同名会话可用 `node src/cli.js cleanup-history` 预览，添加 `--apply` 会删除所有匹配的会话，包括手工创建的同名会话。
 
-三种协议均支持函数工具、流式与非流式回复，以及用户消息中的 Base64 图片。OpenAI 使用 `image_url` 的 data URL，Anthropic 使用 `image.source`，Gemini 使用 `inlineData`。模型请求体默认上限为 256 MiB，包含 Base64 编码开销。当前不支持远程图片 URL、音视频和 OpenAI Responses。停止序列在网关输出端截断。OpenAI 的思考增量通过 `reasoning_content` 单独返回。
+三种协议均支持函数工具、流式与非流式回复，以及用户消息中的 Base64 图片。OpenAI 使用 `image_url` 的 data URL，Anthropic 使用 `image.source`，Gemini 使用 `inlineData`。模型请求体默认上限为 256 MiB，包含 Base64 编码开销。停止序列在网关输出端截断。OpenAI 的思考增量通过 `reasoning_content` 单独返回。
 
-在 DeepSeek Harness 中用 `openai-completions` 导入，Base URL 填 API 地址加 `/v1`。OpenAI 接口支持已声明的函数工具、`tool_choice` 和 `role: tool` 回传，流式和非流式响应都可返回 `tool_calls`。网关转接模型的调用，终端命令由 DSH 按其权限和审批规则执行。`reasoning_effort` 会映射到模型列出的同名等级，其余情况使用模型默认值。
+在 DeepSeek Harness 中用 `openai-completions` 导入，Base URL 填 API 地址加 `/v1`。OpenAI 接口支持已声明的函数工具、`tool_choice` 和 `role: tool` 回传，流式和非流式响应都可返回 `tool_calls`。网关转接模型的调用，终端命令由 DSH 按其权限和审批规则执行。
+
+### 模型能力与参数
+
+模型列表会显示学校登记的上下文和最大输出长度。上下文包含输入和输出，不能全部用于输入。OpenAI 的 `/v1/models` 还会显示学校登记的输入类型、工具和思考能力。具体模型可能拒绝部分参数，以下为 WS 能转发的内容。
+
+| 功能 | 用法 |
+| --- | --- |
+| 思考控制 | OpenAI 使用 `reasoning_effort` 或 `thinking.type`。WS 会转发请求的等级，即使学校目录没有列出它。Anthropic 可使用 `thinking.type` 和 `output_config.effort`。Gemini 使用 `thinkingConfig.thinkingLevel`，或设置 `thinkingBudget` 为 0 关闭、-1 自动。暂不支持精确预算。 |
+| 结构化输出 | OpenAI 使用 `response_format` 的 `json_object` 或 `json_schema`。Anthropic 使用 `output_config.format`。Gemini 使用 `responseMimeType: "application/json"`，可附带 `responseJsonSchema`。 |
+| 远程图片 | OpenAI 的 `image_url.url` 和 Anthropic 的 URL 图片源可填写 HTTP(S) 地址。WS 把地址发给学校，不会自行下载。 |
+| 音视频输入 | OpenAI 入口实验性转发 `input_audio`（Base64 WAV、MP3）和 `video_url`（HTTP(S) 地址或 MP4、WebM 数据 URL）。学校端支持情况待验证。 |
+| 用量 | OpenAI 流式请求设置 `stream_options.include_usage=true`。WS 保留学校返回的缓存、推理等用量明细。缺少明细时无法判断实际命中率。 |
+
+OpenAI 普通流式工具请求按分片返回参数。请等到收到 `finish_reason: "tool_calls"` 后再执行。请求包含严格模式工具或停止序列时，WS 会先收齐参数。网关检查工具名、必填项、常见类型和枚举，客户端仍需按完整 Schema 校验并执行权限检查。
+
+收到 429 时，优先按响应头 `Retry-After` 等待。WS 只在学校返回可识别的信息时提示并发、请求频率、Token 频率或额度限制。当前未提供 Responses 和 Embeddings 接口。
 
 OpenAI 格式的模型列表提供 `supported_reasoning_efforts`、`default_reasoning_effort` 和 `reasoning_enabled_by_default` 扩展字段。客户端可以用 `supported_reasoning_efforts` 生成等级选项，再通过聊天请求里的 `reasoning_effort` 提交选择。字段缺失表示 HiAgent 目录未提供该项。支持等级的模型也会通过 `supported_parameters` 声明 `reasoning_effort`，供 Chatbox 等客户端识别推理能力。
 
