@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { errorBody, HttpError, modelList, normalize, output } from './protocol.js';
-import { toolEvents } from './tool-calls.js';
+import { generateWithTools } from './tool-calls.js';
 
 const pages = new Map([
   ['/', ['index.html', 'text/html']],
@@ -238,8 +238,7 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
         const routeStream = match?.[2] === 'streamGenerateContent';
         const input = normalize(format, await readBody(request), routeModel, routeStream);
         const result = output(format, input.model);
-        const source = await agent.generate(input, signal);
-        const iterator = withStops(toolEvents(source, input), input.stop)[Symbol.asyncIterator]();
+        const iterator = withStops(generateWithTools(agent, input, signal), input.stop)[Symbol.asyncIterator]();
         try {
           let next = await iterator.next();
           if (next.done) throw new HttpError(502, '模型未返回数据');

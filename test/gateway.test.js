@@ -436,3 +436,30 @@ test('上游 SSE 超时报告 HiAgent 推理超时', async () => {
   const events = await new HiAgent(browser).generate({model, history: [{role: 'user', content: 'ping'}]});
   await assert.rejects(events.next(), {status: 504, message: 'HiAgent 推理超过等待时间'});
 });
+
+test('整批工具被拒绝后仅纠正一次，保留原始正文，合并用量且不重复执行', async () => {
+  const {generateWithTools} = await import('../src/tool-calls.js');
+  const read = {name: 'read', parameters: {type: 'object', required: ['file_path']}};
+  const input = {tools: new Map([['read', read]]), history: [{role: 'user', content: '读取文件'}],
+    toolChoice: 'auto', parallelTools: true};
+  const valid = {name: 'read', arguments: {file_path: 'sample.txt'}};
+  let attempts = 0;
+  let recover = true;
+  const agent = {async *generate(request) {
+    attempts++;
+    const retry = request.toolChoice === 'required';
+    if (retry) assert.match(request.history[0].content, /read.*参数/);
+    const calls = retry && recover ? [valid] : [valid, {name: 'read', arguments: {}}];
+    yield {text: '准备读取。<wust_tool_calls>' + JSON.stringify(calls) + '</wust_tool_calls>'};
+    yield {finish: 'stop', usage: {input: 10, output: 5}};
+  }};
+  const run = () => Array.fromAsync(generateWithTools(agent, input, new AbortController().signal));
+  const events = await run();
+  assert.equal(attempts, 2);
+  assert.equal(events.map(event => event.text).join(''), '准备读取。');
+  assert.equal(events.at(-1).toolCalls.length, 1);
+  assert.deepEqual(events.at(-1).usage, {input: 20, output: 10});
+  recover = false;
+  await assert.rejects(run(), /数量超出/);
+  assert.equal(attempts, 4);
+});

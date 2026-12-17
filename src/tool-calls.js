@@ -127,6 +127,17 @@ function toolBlocks(markup) {
   return {calls, text};
 }
 
+class InvalidToolCall extends HttpError {}
+
+const rejectionMessages = {
+  syntax: '工具标记或 JSON 语法错误',
+  call_count: '工具调用数量超出本轮限制',
+  arguments_json: '工具参数无法解析为 JSON',
+  undeclared: '调用了客户端未声明的工具',
+  tool_choice: '工具与指定的 tool_choice 不一致',
+  argument_schema: '参数不符合工具定义'
+};
+
 function collectCalls(markup, native, input) {
   let reason = 'syntax';
   let toolName;
@@ -155,7 +166,8 @@ function collectCalls(markup, native, input) {
       const wrapper = markup && markers.find(marker => markup.startsWith(marker));
       console.info('[gateway] ' + JSON.stringify({event: 'tool_call_rejected', reason, tool: toolName, wrapper: wrapper || 'native'}));
     }
-    throw new HttpError(502, '模型返回了不受支持的工具调用或无效参数');
+    const detail = toolName ? toolName + ' 的' + rejectionMessages[reason] : rejectionMessages[reason];
+    throw new InvalidToolCall(502, '模型工具调用失败，' + detail);
   }
 }
 
@@ -207,6 +219,36 @@ export async function* toolEvents(events, input) {
         yield {...event, finish: 'tool_calls', toolCalls};
       } else if (input.toolChoice !== 'auto') throw new HttpError(502, '模型没有返回请求的工具调用');
       else yield {...event, finish: event.finish === 'tool_calls' ? 'stop' : event.finish};
+    }
+  }
+}
+
+// No call leaves collectCalls until the whole batch validates. Only a rejected
+// batch can be regenerated, never an executed tool or a failed network request.
+export async function* generateWithTools(agent, input, signal) {
+  let usage;
+  const source = await agent.generate(input, signal);
+  async function* trackUsage() {
+    for await (const event of source) {
+      if (event.usage) usage = event.usage;
+      yield event;
+    }
+  }
+  try {
+    yield* toolEvents(trackUsage(), input);
+  } catch (error) {
+    if (!(error instanceof InvalidToolCall) || signal.aborted) throw error;
+    const correction = {role: 'system', content: error.message +
+      '。上一批工具均未执行。根据已有结果，只重新生成下一步所需的一个工具调用，严格使用声明的名称和参数，省略说明文字。'};
+    const retry = {...input, history: [correction, ...input.history], parallelTools: false};
+    if (retry.toolChoice === 'auto') retry.toolChoice = 'required';
+    const replacement = await agent.generate(retry, signal);
+    for await (const event of toolEvents(replacement, retry)) {
+      if (!event.finish) continue;
+      if (usage && event.usage) {
+        event.usage = {input: usage.input + event.usage.input, output: usage.output + event.usage.output};
+      }
+      yield event;
     }
   }
 }
