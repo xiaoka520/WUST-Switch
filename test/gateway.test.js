@@ -184,6 +184,12 @@ test('网关将 Seed、DSML 和原生工具流转成 OpenAI 调用，并用执�
         yield frame({content: '<wust_tool_call_c'});
         yield frame({content: 'alls>[{"name":"ask_user_question","arguments":{"questions":[{"id":"topic",' +
           '"question":"请选择文章主题","options":[{"label":"科技与人工智能"},{"label":"生活与成长"}]}]}}]</wust_tool_call_calls>'});
+      } else if (turn === 'mixed-text') {
+        for (const path of ['one.svg', 'two.svg']) {
+          yield frame({content: '<wust_tool_'});
+          yield frame({content: 'calls>' + JSON.stringify([{name: 'write', arguments: {file_path: path, content: '<svg/>'}}])});
+          yield frame({content: '</wust_tool_calls>继续处理。'});
+        }
       } else if (turn === 'separate-blocks') {
         yield frame({content: '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="write">' +
           '<｜｜DSML｜｜ parameter name="file_path" string="true">one.svg</｜｜DSML｜｜ parameter>' +
@@ -254,6 +260,14 @@ test('网关将 Seed、DSML 和原生工具流转成 OpenAI 调用，并用执�
   turn = 'question-alias';
   const alias = await (await post({...input, tools: [question], stream: false})).json();
   assert.equal(alias.choices[0].message.tool_calls[0].function.name, 'ask_user_question');
+  turn = 'mixed-text';
+  const mixed = await (await post({...input, stream: false})).json();
+  assert.equal(mixed.choices?.[0].message.content, '继续处理。继续处理。');
+  assert.equal(mixed.choices[0].message.tool_calls.length, 2);
+  const streamed = await (await post({...input, stream: true})).text();
+  assert.match(streamed, /继续处理。继续处理。/);
+  assert.match(streamed, /"finish_reason":"tool_calls"/);
+  assert.doesNotMatch(streamed, /wust_tool_calls/);
   turn = 'separate-blocks';
   const multiple = await (await post({...input, stream: false})).json();
   assert.deepEqual(multiple.choices[0].message.tool_calls.map(item => JSON.parse(item.function.arguments).file_path), ['one.svg', 'two.svg']);

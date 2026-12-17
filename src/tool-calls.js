@@ -89,9 +89,15 @@ function singularCalls(markup) {
   return calls;
 }
 
+function firstMarker(text) {
+  const offsets = markers.map(marker => text.indexOf(marker)).filter(offset => offset >= 0);
+  return offsets.length ? Math.min(...offsets) : -1;
+}
+
 function toolBlocks(markup) {
+  let text = '';
   const calls = [];
-  let pending = markup.trim();
+  let pending = markup;
   while (pending) {
     const marker = markers.find(candidate => pending.startsWith(candidate));
     if (!marker) throw new Error('unrecognized tool block');
@@ -108,9 +114,17 @@ function toolBlocks(markup) {
     else if (marker === '<wust_tool_call>') calls.push(...singularCalls(block));
     else calls.push(...taggedCalls(block));
     if (calls.length > 16) throw new Error('too many tool calls');
-    pending = pending.slice(next).trimStart();
+    const rest = pending.slice(next);
+    const start = firstMarker(rest);
+    const prose = start < 0 ? rest : rest.slice(0, start);
+    // Never treat a malformed second call as harmless commentary.
+    if (/<\/?(?:wust_tool_call|seed:tool_call|｜｜DSML｜｜|function\b|parameter\b)/.test(prose)) {
+      throw new Error('malformed tool markup');
+    }
+    if (prose.trim()) text += prose;
+    pending = start < 0 ? '' : rest.slice(start);
   }
-  return calls;
+  return {calls, text};
 }
 
 function collectCalls(markup, native, input) {
@@ -119,10 +133,11 @@ function collectCalls(markup, native, input) {
   try {
     if (markup && native.size) throw new Error('mixed tool formats');
     let calls = [...native].sort(([left], [right]) => left - right).map(([, call]) => call);
-    if (markup) calls = toolBlocks(markup);
+    let text = '';
+    if (markup) ({calls, text} = toolBlocks(markup));
     reason = 'call_count';
     if (!Array.isArray(calls) || calls.length < 1 || calls.length > (input.parallelTools ? 16 : 1)) throw new Error('invalid call count');
-    return calls.map(item => {
+    const toolCalls = calls.map(item => {
       const tool = input.tools.get(item?.name);
       toolName = tool?.name;
       reason = 'arguments_json';
@@ -134,6 +149,7 @@ function collectCalls(markup, native, input) {
         name: tool.name, arguments: JSON.stringify(args)
       }};
     });
+    return {text, toolCalls};
   } catch {
     if (process.env.WS_API_TRACE === '1') {
       const wrapper = markup && markers.find(marker => markup.startsWith(marker));
@@ -167,9 +183,8 @@ export async function* toolEvents(events, input) {
       if (markup) markup += event.text;
       else {
         pending += event.text;
-        const offsets = markers.map(marker => pending.indexOf(marker)).filter(offset => offset >= 0);
-        if (offsets.length) {
-          const start = Math.min(...offsets);
+        const start = firstMarker(pending);
+        if (start >= 0) {
           if (start) yield {text: pending.slice(0, start)};
           markup = pending.slice(start);
           pending = '';
@@ -187,7 +202,9 @@ export async function* toolEvents(events, input) {
       if (pending) yield {text: pending};
       if (markup || native.size) {
         if (event.finish === 'length') throw new HttpError(502, '模型输出在工具调用结束前被截断');
-        yield {...event, finish: 'tool_calls', toolCalls: collectCalls(markup, native, input)};
+        const {text, toolCalls} = collectCalls(markup, native, input);
+        if (text) yield {text};
+        yield {...event, finish: 'tool_calls', toolCalls};
       } else if (input.toolChoice !== 'auto') throw new HttpError(502, '模型没有返回请求的工具调用');
       else yield {...event, finish: event.finish === 'tool_calls' ? 'stop' : event.finish};
     }
