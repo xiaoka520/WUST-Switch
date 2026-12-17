@@ -706,11 +706,12 @@ export class SchoolSession {
     });
   }
 
-  async #hiagent(jar, url, payload, {signal, stream = false, referer = market, timeoutSignal} = {}) {
+  async #hiagent(jar, url, payload, {signal, stream = false, referer = market, timeoutSignal, modelKey} = {}) {
     try {
       return await fetchSchool(jar, url, {method: 'POST', signal, timeoutSignal,
         headers: {'Content-Type': 'application/json', Origin: hiagent, Referer: referer,
-          Accept: stream ? 'text/event-stream' : 'application/json', ...await hiAgentHeaders(jar, url)},
+          Accept: stream ? 'text/event-stream' : 'application/json', ...await hiAgentHeaders(jar, url),
+          ...(modelKey ? {Authorization: `Bearer ${modelKey}`} : {})},
         body: JSON.stringify(payload)});
     } catch (error) {
       if (!signal?.aborted) this.#failure(error, 'hiagent');
@@ -725,12 +726,15 @@ export class SchoolSession {
     if (this.status !== 'ready') throw new HttpError(503, this.#lastError?.message ?? '请先在网关面板登录学校');
   }
 
-  async request(path, payload, {signal, stream, retryOnRenewal} = {}) {
+  async request(path, payload, {signal, stream, retryOnRenewal, modelKey, workspace} = {}) {
     await this.#ensure();
     const url = trustedURL(path, hiagent);
     if (url.origin !== hiagent || !url.pathname.startsWith('/api/')) throw new HttpError(400, 'HiAgent 地址错误');
+    if (modelKey && (url.pathname !== '/api/aigw/v1/chat/completions' || !workspace)) {
+      throw new HttpError(400, '模型密钥只能用于当前空间的推理接口');
+    }
     const timeout = stream ? inferenceTimeout() : undefined;
-    const options = {signal, stream, timeoutSignal: timeout?.signal};
+    const options = {signal, stream, timeoutSignal: timeout?.signal, modelKey, workspace};
     let readingStream = false;
     try {
       const response = await this.#requestHiAgent(url, payload, options, retryOnRenewal);
@@ -746,17 +750,31 @@ export class SchoolSession {
   }
 
   async #requestHiAgent(url, payload, options, retryOnRenewal) {
-    let response = await this.#hiagent(this.jar, url, payload, options);
-    if ([301, 302, 401, 403].includes(response.status) || response.headers.get('content-type')?.includes('text/html')) {
+    const send = async () => {
+      const jar = this.jar;
+      if (options.workspace && (await this.workspace() !== options.workspace || jar !== this.jar)) {
+        throw new HttpError(409, '工作空间已改变，请重新请求');
+      }
+      return this.#hiagent(jar, url, payload, options);
+    };
+    let response = await send();
+    if ([301, 302, 303, 307, 308].includes(response.status) ||
+        (!options.modelKey && [401, 403].includes(response.status)) || response.headers.get('content-type')?.includes('text/html')) {
       await response.body?.cancel();
       this.#layers.hiagent = 'required';
       this.status = 'restoring';
       const renewed = await this.renew();
       if (!renewed || !retryOnRenewal) throw new HttpError(503, this.#lastError?.message ?? '会话已续期，请重试当前请求');
-      response = await this.#hiagent(this.jar, url, payload, options);
+      response = await send();
     }
     if (!response.ok) {
       await response.body?.cancel();
+      if (options.modelKey && [401, 403].includes(response.status)) {
+        throw new HttpError(502, 'HiAgent 拒绝模型密钥，请检查当前空间的模型授权');
+      }
+      if (options.modelKey && [400, 413, 422].includes(response.status)) {
+        throw new HttpError(response.status, 'HiAgent 不接受此次推理参数，请检查模型能力、工具定义和上下文长度');
+      }
       const error = new HttpError(response.status === 429 ? 429 : 502, 'HiAgent 拒绝模型请求（HTTP ' + response.status + '）');
       this.#failure(error, 'hiagent');
       throw error;

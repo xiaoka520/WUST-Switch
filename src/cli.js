@@ -16,6 +16,8 @@ const help = `WUSTSwitch
   admin-token                   显示 Web UI 管理令牌
   key                           登录后生成并显示网关 API 密钥
   status                        查看当前上游与会话状态
+  check-aksk                    用当前学校会话对比加签前后的模型列表
+  check-aksk --test-tools --model ID  诊断旧体验中心签名 Chat，与正式网关推理路径不同
   otp [--remove]                导入已有学校 OTP 密钥或移除本地 OTP
   cancel-login                  取消当前学校认证任务
   cleanup-history [--apply]     预览或删除当前工作区中标题恰为 WUSTSwitch 的旧会话
@@ -51,7 +53,7 @@ async function terminalAuth(action) {
   }});
   output.isTTY = true;
   output.columns = process.stdout.columns;
-  const terminal = createInterface({input: process.stdin, output, terminal: true});
+  const terminal = createInterface({input: process.stdin, output, terminal: true, historySize: 0});
   async function question(prompt, secret = false) {
     if (!secret) return (await terminal.question(prompt)).trim();
     process.stdout.write(prompt);
@@ -138,6 +140,7 @@ function listen(server, port, host) {
 
 async function main() {
   const {values, positionals} = parseArgs({allowPositionals: true, options: {
+    'test-tools': {type: 'boolean'},
     port: {type: 'string'}, 'web-port': {type: 'string'}, demo: {type: 'boolean'}, stream: {type: 'boolean'}, 'no-stream': {type: 'boolean'},
     remove: {type: 'boolean'}, apply: {type: 'boolean'}, 'forget-passkey': {type: 'boolean'}, model: {type: 'string'}, passkey: {type: 'boolean'}, password: {type: 'boolean'}, help: {type: 'boolean', short: 'h'}
   }});
@@ -146,6 +149,30 @@ async function main() {
   const port = portNumber(values.port ?? process.env.WS_API_PORT ?? process.env.WS_PORT ?? '8765', 'API 端口');
   const webPort = portNumber(values['web-port'] ?? process.env.WS_WEB_PORT ?? '8766', 'Web UI 端口');
   const directory = resolve(process.env.WS_STATE_DIR || '.wustswitch');
+  if (command === 'check-aksk') {
+    if (Boolean(values['test-tools']) !== Boolean(values.model?.trim())) {
+      throw new Error('工具验证请同时指定 --test-tools 和 --model ID');
+    }
+    if (rest.length || !process.stdin.isTTY || !process.stdout.isTTY) {
+      throw new Error('请在交互终端执行 check-aksk，勿将密钥放入命令行');
+    }
+    const {checkAKSK} = await import('./check-aksk.js');
+    const result = await terminalAuth(question => checkAKSK(directory, question, values.model?.trim()));
+    console.log('统一认证，未加签：HTTP %d，首页 %d 个模型服务', result.baseline.status, result.baseline.models.length);
+    console.log('统一认证 + AK/SK：HTTP %d，首页 %d 个模型服务', result.signed.status, result.signed.models.length);
+    console.table(result.signed.models);
+    console.log(result.same ? '两次返回的服务 ID 一致。' : '两次返回的服务 ID 不同。');
+    console.log('两次目录请求都带学校会话，无法据此判断 AK/SK 能否单独登录。');
+    if (result.tools) {
+      const {supported, enabled, status, frames, received, valid} = result.tools;
+      console.log('目录声明流式工具支持 %s，启用 %s。', supported ?? '未知', enabled ?? '未知');
+      console.log('签名 Chat 返回 HTTP %d，共 %d 个 SSE 数据帧。', status, frames);
+      console.log(valid ? '收到正确的原生工具调用，未执行。' : received
+        ? '收到 tool_calls，但函数名或参数未通过检查。' : '本次未收到原生 tool_calls。');
+      if (!valid) process.exitCode = 2;
+    }
+    return;
+  }
   const adminToken = persistent('admin-token', () => randomBytes(32).toString('base64url'), directory);
   if (command === 'admin-token') return console.log(adminToken);
   const apiBase = 'http://127.0.0.1:' + port;

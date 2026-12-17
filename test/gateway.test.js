@@ -9,13 +9,14 @@ const key = 'test-key';
 const model = 'DeepSeek-Test';
 const workspace = 'personal-test';
 const commands = [];
+const fixtureKey = {ID: 'k1', Name: 'WS-test', WorkspaceID: workspace, ModelIDs: ['native-model-id']};
 
 function browserFixture() {
   return {
     status: 'ready',
     workspace: async () => workspace,
     async request(path, body, {stream}) {
-      const action = new URL(path, 'https://hiagent.wust.edu.cn').searchParams.get('Action');
+      const action = path === '/api/aigw/v1/chat/completions' ? 'Chat' : new URL(path, 'https://hiagent.wust.edu.cn').searchParams.get('Action');
       commands.push({action, body, stream});
       if (action === 'Chat') {
         return (async function* () {
@@ -32,14 +33,8 @@ function browserFixture() {
             Token: {ContextTokens: 1_024_000, MaxTokens: {Max: 384_000}},
             Reasoning: {Effort: {Types: ['low', 'high'], DefaultType: 'low'}, Switch: {DefaultType: 'disabled'}}
           }}}], Total: 1},
-        CreateConversation: {ConversationInfo: {ConversationID: 'conversation', ProjectList: [{SessionID: 'session'}]}},
-        DeleteConversation: {},
-        GetModelUserSettings: {ModelVersionConfiguration: {UserSettings: JSON.stringify([
-          {Name: 'max_tokens', Type: 'Int'}, {Name: 'system_prompt', Type: 'Text'},
-          {Name: 'reasoning_effort', Show: true, Value: 'low', Options: ['low:低', 'high:高']}
-        ])}},
-        UpdateModelUserSettings: {ConversationInfo: {}},
-        BatchCreateMessages: {MessageList: [{MessageID: 'message'}]}
+        ListModelKeys: {Items: [fixtureKey], Total: 1},
+        GetModelKey: {Item: {...fixtureKey, APIKey: 'fixture-secret'}}
       }[action];
       assert.ok(payload, action);
       return {Result: payload};
@@ -87,7 +82,7 @@ test('HiAgent 网关通过三种协议处理模型目录、文本和 SSE', async
   assert.deepEqual(discovered.supported_reasoning_efforts, ['low', 'high']);
   assert.equal(discovered.default_reasoning_effort, 'low');
   assert.equal(discovered.reasoning_enabled_by_default, false);
-  assert.deepEqual(discovered.architecture.input_modalities, ['text']);
+  assert.deepEqual(discovered.architecture.input_modalities, ['text', 'image']);
   assert.ok(discovered.supported_parameters.includes('reasoning_effort'));
   assert.equal((await (await request('/anthropic/v1/models')).json()).data[0].type, 'model');
   assert.equal((await (await request('/v1beta/models')).json()).models[0].name, 'models/' + model);
@@ -95,9 +90,10 @@ test('HiAgent 网关通过三种协议处理模型目录、文本和 SSE', async
   const input = {model, messages: [{role: 'system', content: '简短回答'}, {role: 'user', content: '你好'}]};
   const ordinary = await (await request('/v1/chat/completions', {...input, stream: false, max_completion_tokens: 32, stop: ['！再']})).json();
   assert.equal(ordinary.choices[0].message.content, '你好');
-  const update = commands.find(command => command.action === 'UpdateModelUserSettings');
-  assert.deepEqual(JSON.parse(update.body.UserSettings).map(item => item.Value), ['32', '简短回答', 'low']);
-  assert.equal(commands.find(command => command.action === 'Chat').body.MessageID, 'message');
+  const update = commands.find(command => command.action === 'Chat');
+  assert.equal(update.body.model, 'native-model-id');
+  assert.deepEqual(update.body.messages, input.messages);
+  assert.equal(update.body.max_tokens, 32);
 
   const tools = [{type: 'function', function: {name: 'lookup', parameters: {type: 'object'}}}];
   const openStream = await request('/v1/chat/completions', {...input, stream_options: {include_usage: true},
@@ -108,13 +104,13 @@ test('HiAgent 网关通过三种协议处理模型目录、文本和 SSE', async
   assert.match(openFrames, /"content":"你好！"/);
   assert.match(openFrames, /"total_tokens":14/);
   assert.match(openFrames, /data: \[DONE\]/);
-  const lastUpdate = commands.filter(command => command.action === 'UpdateModelUserSettings').at(-1);
-  assert.equal(JSON.parse(lastUpdate.body.UserSettings).find(setting => setting.Name === 'reasoning_effort').Value, 'high');
+  const lastUpdate = commands.filter(command => command.action === 'Chat').at(-1);
+  assert.equal(lastUpdate.body.reasoning_effort, 'high');
   const unsupportedEffort = await request('/v1/chat/completions', {...input, reasoning_effort: 'medium'});
   assert.equal(unsupportedEffort.status, 200);
   await unsupportedEffort.text();
-  const fallback = commands.filter(command => command.action === 'UpdateModelUserSettings').at(-1);
-  assert.equal(JSON.parse(fallback.body.UserSettings).find(setting => setting.Name === 'reasoning_effort').Value, 'low');
+  const fallback = commands.filter(command => command.action === 'Chat').at(-1);
+  assert.equal(fallback.body.reasoning_effort, undefined);
 
   const anth = {model, messages: [{role: 'user', content: [{type: 'text', text: '你好'}]}], max_tokens: 64};
   const anthHeaders = {'x-api-key': key, 'anthropic-version': '2023-06-01'};
@@ -143,135 +139,81 @@ test('HiAgent 网关通过三种协议处理模型目录、文本和 SSE', async
   assert.equal(unknown.status, 404);
 });
 
-test('网关将 Seed、DSML 和原生工具流转成 OpenAI 调用，并用执行结果继续对话', async t => {
+test('原生调用分片、思考和工具结果按协议往返，XML 仅作为文本', async t => {
   const browser = browserFixture();
   const request = browser.request.bind(browser);
-  let turn = 'seed';
-  browser.request = async (...args) => {
-    if (!args[0].includes('Action=Chat&')) return request(...args);
+  const seen = [];
+  browser.request = async (path, body, options) => {
+    if (!path.endsWith('/chat/completions')) return request(path, body, options);
+    assert.equal(options.modelKey, 'fixture-secret');
+    assert.equal(options.workspace, workspace);
+    seen.push(body);
     return (async function* () {
-      const frame = delta => 'data: ' + JSON.stringify({choices: [{delta}]}) + '\n\n';
-      if (turn === 'seed') {
-        for (const content of ['准备保存。<se', 'ed:tool_call><function name="write">',
-          '<parameter name="file_path" string="true">penguin.svg</parameter>',
-          '<parameter name="content" string="true">&lt;svg&gt;&lt;/svg&gt;</parameter>', '</function></seed:tool_call>']) {
-          yield frame({content});
-        }
-      } else if (turn === 'dsml') {
-        yield frame({content: '<｜｜DS'});
-        yield frame({content: 'ML｜｜ calls>\n<｜｜DSML｜｜ invoke name="write">\n' +
-          '<｜｜DSML｜｜ parameter name="file_path" string="true">penguin.svg</｜｜DSML｜｜ parameter>\n' +
-          '<｜｜DSML｜｜ parameter name="content" string="true"><svg></svg></｜｜DSML｜｜ parameter>\n' +
-          '</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'});
-      } else if (turn === 'native') {
-        yield frame({tool_calls: [{index: 0, type: 'function', function: {name: 'write', arguments: '{"file_path":'}}]});
-        yield frame({tool_calls: [{index: 0, function: {arguments: '"penguin.svg","content":"<svg></svg>"}'}}]});
-      } else if (turn === 'invalid') {
-        yield frame({content: '<wust_tool_calls>[{"name":"write","arguments":{"file_path":"penguin.svg","content":42}}]</wust_tool_calls>'});
-      } else if (turn === 'pwd') {
-        yield frame({content: '<seed:tool_call><function name="bash">' +
-          '<parameter name="command" string="true">pwd</parameter></function></seed:tool_call>'});
-      } else if (turn === 'shell') {
-        yield frame({content: '<wust_tool_calls>[{"name":"bash","arguments":{"command":"echo test"}}]</wust_tool_calls>'});
-      } else if (turn === 'question') {
-        yield frame({content: '<wust_tool_'});
-        yield frame({content: 'call> <name>ask_user_question</name> <arguments> ' + JSON.stringify({questions: [
-          {id: 'topic', header: '文章主题', question: '您希望写什么主题？', options: [
-            {label: '科技与人工智能', description: 'AI 对生活的影响'}, {label: '生活与成长', description: '阅读与习惯'}
-          ]}
-        ]}) + ' </arguments> </wust_tool_call>'});
-      } else if (turn === 'question-alias') {
-        yield frame({content: '<wust_tool_call_c'});
-        yield frame({content: 'alls>[{"name":"ask_user_question","arguments":{"questions":[{"id":"topic",' +
-          '"question":"请选择文章主题","options":[{"label":"科技与人工智能"},{"label":"生活与成长"}]}]}}]</wust_tool_call_calls>'});
-      } else if (turn === 'mixed-text') {
-        for (const path of ['one.svg', 'two.svg']) {
-          yield frame({content: '<wust_tool_'});
-          yield frame({content: 'calls>' + JSON.stringify([{name: 'write', arguments: {file_path: path, content: '<svg/>'}}])});
-          yield frame({content: '</wust_tool_calls>继续处理。'});
-        }
-      } else if (turn === 'separate-blocks') {
-        yield frame({content: '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="write">' +
-          '<｜｜DSML｜｜ parameter name="file_path" string="true">one.svg</｜｜DSML｜｜ parameter>' +
-          '<｜｜DSML｜｜ parameter name="content" string="true"><svg/></｜｜DSML｜｜ parameter>' +
-          '</｜｜DSML｜｜ invoke></｜｜DSML｜｜calls>\n' +
-          '<wust_tool_calls>[{"name":"write","arguments":{"file_path":"two.svg","content":"<svg/>"}}]</wust_tool_calls>'});
-      } else yield frame({content: '已保存。'});
+      const frame = (delta, finish_reason) => 'data: ' + JSON.stringify({choices: [{delta, finish_reason}]}) + '\n\n';
+      if (body.messages.at(-1).role === 'tool') {
+        yield frame({content: '<wust_tool_call>example</wust_tool_call>'}, 'stop');
+      } else {
+        yield frame({reasoning_content: 'thought'});
+        yield frame({tool_calls: [{index: 0, id: 'call_1', type: 'function', function: {name: 'lookup', arguments: '{"x":'}}]});
+        yield frame({tool_calls: [{index: 0, function: {arguments: '1}'}}]}, 'tool_calls');
+      }
       yield 'data: [DONE]\n\n';
     })();
   };
-  const service = gateway({agent: new HiAgent(browser), key});
-  t.after(() => { service.closeAllConnections(); service.close(); });
-  service.listen(0, '127.0.0.1');
-  await once(service, 'listening');
-  const write = {type: 'function', function: {name: 'write', parameters: {type: 'object',
-    properties: {file_path: {type: 'string'}, content: {type: 'string'}}, required: ['file_path', 'content'], additionalProperties: false}}};
-  const input = {model, tools: [write], messages: [{role: 'user', content: '保存企鹅 SVG'}]};
-  const post = body => fetch(`http://127.0.0.1:${service.address().port}/v1/chat/completions`, {method: 'POST',
-    headers: {Authorization: 'Bearer ' + key, 'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-  const text = await (await post(input)).text();
-  assert.match(text, /准备保存/);
-  assert.doesNotMatch(text, /seed:tool_call/);
-  const chunks = text.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
-  const delta = chunks.flatMap(chunk => chunk.choices).find(choice => choice.delta.tool_calls);
-  assert.ok(delta);
-  const {index, ...call} = delta.delta.tool_calls[0];
-  assert.equal(index, 0);
-  assert.deepEqual(JSON.parse(call.function.arguments), {file_path: 'penguin.svg', content: '<svg></svg>'});
-  assert.match(text, /"finish_reason":"tool_calls"/);
+  const server = gateway({agent: new HiAgent(browser), key});
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const post = async (path, body) => {
+    const r = await fetch('http://127.0.0.1:' + server.address().port + path, {method: 'POST',
+      headers: {Authorization: 'Bearer ' + key, 'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    assert.equal(r.status, 200);
+    return r.headers.get('content-type').includes('json') ? r.json() : r.text();
+  };
+  const fn = {name: 'lookup', parameters: {type: 'object'}};
+  const user = {role: 'user', content: 'test'};
+  const open = {model, stream: false, messages: [user], tools: [{type: 'function', function: fn}]};
+  const chat = '/v1/chat/completions';
+  const reply = (await post(chat, open)).choices[0];
+  assert.equal(reply.finish_reason, 'tool_calls');
+  assert.deepEqual(seen[0].messages, [user]);
+  assert.equal(reply.message.reasoning_content, 'thought');
+  assert.equal(reply.message.tool_calls[0].function.arguments, '{"x":1}');
+  assert.match(await post(chat, {...open, stream: true}), /"tool_calls":\[\{"index":0,"id":"call_1"/);
+  const result = {role: 'tool', tool_call_id: 'call_1', content: 'ok'};
+  const messages = [user, reply.message, result];
+  assert.equal((await post(chat, {...open, messages})).choices[0].message.content, '<wust_tool_call>example</wust_tool_call>');
+  assert.deepEqual(seen.at(-1).messages, messages);
 
-  turn = 'followup';
-  const continuation = await post({...input, stream: false, messages: [...input.messages,
-    {role: 'assistant', content: null, tool_calls: [call]}, {role: 'tool', tool_call_id: call.id, content: '写入成功'}]});
-  assert.equal((await continuation.json()).choices[0].message.content, '已保存。');
-  assert.match(commands.findLast(item => item.action === 'BatchCreateMessages').body.MessageList[0].Content, /当前工具结果[\s\S]*写入成功/);
+  const anth = {model, max_tokens: 200, messages: [user], stream: false, tools: [{name: fn.name, input_schema: fn.parameters}]};
+  const a = await post('/v1/messages', anth);
+  assert.equal(a.stop_reason, 'tool_use');
+  assert.deepEqual(a.content[0].input, {x: 1});
+  assert.match(await post('/v1/messages', {...anth, stream: true}), /input_json_delta/);
+  await post('/v1/messages', {...anth, messages: [user, {role: 'assistant', content: a.content},
+    {role: 'user', content: [{type: 'tool_result', tool_use_id: a.content[0].id, content: 'ok'}]}]});
+  assert.deepEqual(seen.at(-1).messages.at(-1), result);
 
-  turn = 'native';
-  const native = await (await post({...input, stream: false, tool_choice: {type: 'function', function: {name: 'write'}}})).json();
-  assert.equal(native.choices[0].finish_reason, 'tool_calls');
-  assert.deepEqual(JSON.parse(native.choices[0].message.tool_calls[0].function.arguments), {file_path: 'penguin.svg', content: '<svg></svg>'});
+  const gem = {tools: [{functionDeclarations: [fn]}], contents: [{role: 'user', parts: [{text: 'test'}]}]};
+  const path = '/v1beta/models/' + model + ':generateContent';
+  const g = (await post(path, gem)).candidates[0].content;
+  assert.deepEqual(g.parts[0].functionCall.args, {x: 1});
+  await post(path, {...gem, contents: [...gem.contents, g, {role: 'user',
+    parts: [{functionResponse: {name: 'lookup', response: {answer: 'ok'}}}]}]});
+  assert.equal(seen.at(-1).messages.at(-1).tool_call_id, 'call_1');
+});
 
-  turn = 'dsml';
-  const deepseek = await (await post({...input, stream: false})).json();
-  assert.equal(deepseek.choices[0].finish_reason, 'tool_calls');
-  assert.deepEqual(JSON.parse(deepseek.choices[0].message.tool_calls[0].function.arguments), {file_path: 'penguin.svg', content: '<svg></svg>'});
-
-  turn = 'invalid';
-  assert.equal((await post({...input, stream: false})).status, 502);
-  const bash = {type: 'function', function: {name: 'bash', parameters: {type: 'object',
-    properties: {command: {type: 'string'}}, required: ['command']}}};
-  turn = 'pwd';
-  const pwd = await (await post({...input, tools: [bash], stream: false, tool_choice: 'required'})).json();
-  assert.deepEqual(JSON.parse(pwd.choices[0].message.tool_calls[0].function.arguments), {command: 'pwd'});
-  turn = 'shell';
-  const command = await (await post({...input, tools: [bash], stream: false})).json();
-  assert.deepEqual(JSON.parse(command.choices[0].message.tool_calls[0].function.arguments), {command: 'echo test'});
-  assert.equal((await post({...input, stream: false})).status, 502);
-
-  turn = 'question';
-  const question = {type: 'function', function: {name: 'ask_user_question', parameters: {type: 'object',
-    properties: {questions: {type: 'array', items: {type: 'object', required: ['id', 'question', 'options']}}}, required: ['questions']}}};
-  const questionStream = await (await post({...input, tools: [question]})).text();
-  assert.doesNotMatch(questionStream, /<wust_tool_call>/);
-  const questionCall = questionStream.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)))
-    .flatMap(chunk => chunk.choices).find(choice => choice.delta.tool_calls).delta.tool_calls[0];
-  assert.equal(questionCall.function.name, 'ask_user_question');
-  assert.equal(JSON.parse(questionCall.function.arguments).questions[0].options[0].label, '科技与人工智能');
-  turn = 'question-alias';
-  const alias = await (await post({...input, tools: [question], stream: false})).json();
-  assert.equal(alias.choices[0].message.tool_calls[0].function.name, 'ask_user_question');
-  turn = 'mixed-text';
-  const mixed = await (await post({...input, stream: false})).json();
-  assert.equal(mixed.choices?.[0].message.content, '继续处理。继续处理。');
-  assert.equal(mixed.choices[0].message.tool_calls.length, 2);
-  const streamed = await (await post({...input, stream: true})).text();
-  assert.match(streamed, /继续处理。继续处理。/);
-  assert.match(streamed, /"finish_reason":"tool_calls"/);
-  assert.doesNotMatch(streamed, /wust_tool_calls/);
-  turn = 'separate-blocks';
-  const multiple = await (await post({...input, stream: false})).json();
-  assert.deepEqual(multiple.choices[0].message.tool_calls.map(item => JSON.parse(item.function.arguments).file_path), ['one.svg', 'two.svg']);
-  assert.equal((await post({...input, stream: false, parallel_tool_calls: false})).status, 502);
+test('拒绝跨空间或绑定不符的密钥，不发送推理请求', async () => {
+  const browser = browserFixture();
+  const request = browser.request.bind(browser);
+  browser.request = async (...args) => {
+    assert.ok(!args[0].endsWith('/chat/completions'));
+    const data = await request(...args);
+    if (data.Result.Item) data.Result.Item.WorkspaceID = 'other';
+    return data;
+  };
+  const events = new HiAgent(browser).generate({model, history: [{role: 'user', content: 'test'}]});
+  await assert.rejects(events.next(), /绑定不匹配/);
 });
 
 test('桌面来源兼容只用于本机直连且使用 Bearer 密钥的 OpenAI API', async t => {
@@ -355,66 +297,11 @@ test('旧会话清理仅删除当前工作区的同名记录，先分页读取�
   assert.deepEqual(actions, ['list:1', 'list:2', 'delete:legacy-first', 'delete:legacy-last']);
 });
 
-test('临时会话在推理完成、超时、取消或准备失败后独立清理', async () => {
-  for (const outcome of ['finish', 'timeout', 'cancel', 'setup-error']) {
-    const browser = browserFixture();
-    const request = browser.request.bind(browser);
-    const client = new AbortController();
-    const cleanup = Promise.withResolvers();
-    const allowCleanup = Promise.withResolvers();
-    let cleanupCalls = 0;
-    let streamClosed = false;
-    browser.request = async (path, body, options) => {
-      const {signal} = options;
-      if (path.includes('Action=DeleteConversation&')) {
-        cleanupCalls++;
-        cleanup.resolve({body, signal, streamClosed});
-        await allowCleanup.promise;
-        return {Result: {}};
-      }
-      if (outcome === 'setup-error' && path.includes('Action=BatchCreateMessages&')) throw new Error('setup failed');
-      if (path.includes('Action=Chat&')) return (async function* () {
-        try {
-          yield 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n';
-          if (outcome === 'timeout') throw new DOMException('expired', 'TimeoutError');
-          signal.throwIfAborted();
-          yield 'data: [DONE]\n\n';
-        } finally { streamClosed = true; }
-      })();
-      return request(path, body, options);
-    };
-
-    const events = new HiAgent(browser).generate({model, history: [{role: 'user', content: 'ping'}]}, client.signal);
-    try {
-      if (outcome === 'setup-error') await assert.rejects(events.next(), /setup failed/);
-      else {
-        assert.deepEqual(await events.next(), {done: false, value: {text: 'partial'}});
-        assert.equal(cleanupCalls, 0);
-        if (outcome === 'timeout') await assert.rejects(events.next(), {status: 504});
-        else if (outcome === 'cancel') {
-          client.abort();
-          await events.return();
-        } else {
-          assert.equal((await events.next()).value.finish, 'stop');
-          assert.equal(cleanupCalls, 0);
-          await events.return();
-        }
-      }
-      assert.equal(cleanupCalls, 1);
-      const deletion = await cleanup.promise;
-      assert.deepEqual(deletion.body, {WorkspaceID: workspace, ConversationID: 'conversation'});
-      assert.equal(deletion.streamClosed, outcome !== 'setup-error');
-      assert.notEqual(deletion.signal, client.signal);
-      assert.equal(deletion.signal.aborted, false);
-    } finally { allowCleanup.resolve(); }
-  }
-});
-
 test('上游突然中断不会被报告成完整回复', async () => {
   const browser = browserFixture();
   const request = browser.request.bind(browser);
   browser.request = async (...args) => {
-    if (args[0].includes('Action=Chat&')) return (async function* () {
+    if (args[0].endsWith('/chat/completions')) return (async function* () {
       yield 'event:message\ndata:{"choices":[{"delta":{"content":"partial"}}]}\n\n';
     })();
     return request(...args);
@@ -428,7 +315,7 @@ test('上游 SSE 超时报告 HiAgent 推理超时', async () => {
   const browser = browserFixture();
   const request = browser.request.bind(browser);
   browser.request = async (...args) => {
-    if (args[0].includes('Action=Chat&')) return (async function* () {
+    if (args[0].endsWith('/chat/completions')) return (async function* () {
       throw new DOMException('expired', 'TimeoutError');
     })();
     return request(...args);
@@ -437,44 +324,43 @@ test('上游 SSE 超时报告 HiAgent 推理超时', async () => {
   await assert.rejects(events.next(), {status: 504, message: 'HiAgent 推理超过等待时间'});
 });
 
-test('整批工具被拒绝后仅纠正一次，保留原始正文，合并用量且不重复执行', async () => {
-  const {generateWithTools} = await import('../src/tool-calls.js');
-  const read = {name: 'read', parameters: {type: 'object', required: ['file_path']}};
-  const input = {tools: new Map([['read', read]]), history: [{role: 'user', content: '读取文件'}],
-    toolChoice: 'auto', parallelTools: true};
-  const valid = {name: 'read', arguments: {file_path: 'sample.txt'}};
-  let attempts = 0;
-  let recover = true;
-  const agent = {async *generate(request) {
-    attempts++;
-    const retry = request.toolChoice === 'required';
-    if (retry) assert.match(request.history[0].content, /read.*参数/);
-    const calls = retry && recover ? [valid] : [valid, {name: 'read', arguments: {}}];
-    yield {text: '准备读取。<wust_tool_calls>' + JSON.stringify(calls) + '</wust_tool_calls>'};
-    yield {finish: 'stop', usage: {input: 10, output: 5}};
-  }};
-  const run = () => Array.fromAsync(generateWithTools(agent, input, new AbortController().signal));
-  const events = await run();
-  assert.equal(attempts, 2);
-  assert.equal(events.map(event => event.text).join(''), '准备读取。');
-  assert.equal(events.at(-1).toolCalls.length, 1);
-  assert.deepEqual(events.at(-1).usage, {input: 20, output: 10});
-  recover = false;
-  await assert.rejects(run(), /数量超出/);
-  assert.equal(attempts, 4);
+test('按需创建仅限个人空间，两个并发请求只创建一个单模型密钥', async t => {
+  const previous = process.env.WS_AUTO_MODEL_KEYS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.WS_AUTO_MODEL_KEYS;
+    else process.env.WS_AUTO_MODEL_KEYS = previous;
+  });
+  const browser = browserFixture();
+  const request = browser.request.bind(browser);
+  let created = 0;
+  browser.request = async (path, body, opts) => {
+    if (path.includes('Action=ListModelKeys&')) return {Result: {Items: [], Total: 0}};
+    if (path.includes('Action=CreateModelKey&')) {
+      created++;
+      assert.equal(opts.retryOnRenewal, false);
+      assert.deepEqual(body, {WorkspaceID: workspace, ModelIDs: ['native-model-id'], Name: 'WS-native-model-id'});
+      return {Result: {ID: fixtureKey.ID}};
+    }
+    return request(path, body, opts);
+  };
+  const agent = new HiAgent(browser);
+  const run = () => Array.fromAsync(agent.generate({model, history: [{role: 'user', content: 'ping'}]}));
+  process.env.WS_AUTO_MODEL_KEYS = '0';
+  await assert.rejects(run(), /缺少 WS-/);
+  process.env.WS_AUTO_MODEL_KEYS = '1';
+  await Promise.all([run(), run()]);
+  assert.equal(created, 1);
 });
 
-test('豆包连续输出五个 result 包装的调用时，逐字符分片也只向 DSH 发送结构化调用', async () => {
-  const {toolEvents} = await import('../src/tool-calls.js');
-  const names = ['todo_write', 'glob', 'read', 'read', 'grep'];
-  const tools = new Map(names.map(name => [name, {name, parameters: {type: 'object'}}]));
-  const input = {tools, toolChoice: 'auto', parallelTools: true};
-  const blocks = names.map(name => '<wust_tool_call_result>\n<tool_call_name>' + name +
-    '</tool_call_name>\n<tool_call_arguments>{}</tool_call_arguments>\n</wust_tool_call_result>');
-  const chunks = Array.from('继续演示。' + blocks.join('\n'), text => ({text}));
-  const events = await Array.fromAsync(toolEvents([...chunks, {finish: 'stop'}], input));
-  assert.equal(events.map(event => event.text).join(''), '继续演示。');
-  assert.deepEqual(events.at(-1).toolCalls.map(call => call.function.name), names);
-  const result = '<wust_tool_call_result><output>完成</output></wust_tool_call_result>';
-  await assert.rejects(Array.fromAsync(toolEvents([{text: result}, {finish: 'stop'}], input)), /语法错误/);
+test('三种协议的图片统一转换为原生 data URL', async () => {
+  const {normalize} = await import('../src/protocol.js');
+  const data = 'YWJj';
+  const part = {type: 'image_url', image_url: {url: 'data:image/png;base64,' + data}};
+  const inputs = [
+    normalize('openai', {model, messages: [{role: 'user', content: [part]}]}),
+    normalize('anthropic', {model, max_tokens: 128, messages: [{role: 'user', content: [
+      {type: 'image', source: {type: 'base64', media_type: 'image/png', data}}]}]}),
+    normalize('gemini', {contents: [{role: 'user', parts: [{inlineData: {mimeType: 'image/png', data}}]}]}, model, false)
+  ];
+  for (const input of inputs) assert.equal(input.history[0].content[0].image_url.url, part.image_url.url);
 });

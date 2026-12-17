@@ -3,7 +3,6 @@ import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { errorBody, HttpError, modelList, normalize, output } from './protocol.js';
-import { generateWithTools } from './tool-calls.js';
 
 const pages = new Map([
   ['/', ['index.html', 'text/html']],
@@ -58,6 +57,7 @@ async function* withStops(events, stops) {
   let pending = '';
   let stopSequence;
   for await (const event of events) {
+    if (event.reasoning && !stopSequence) yield event;
     if (event.text && !stopSequence) {
       pending += event.text;
       const first = stops.map(stop => ({stop, at: pending.indexOf(stop)}))
@@ -238,7 +238,7 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
         const routeStream = match?.[2] === 'streamGenerateContent';
         const input = normalize(format, await readBody(request), routeModel, routeStream);
         const result = output(format, input.model);
-        const iterator = withStops(generateWithTools(agent, input, signal), input.stop)[Symbol.asyncIterator]();
+        const iterator = withStops(await agent.generate(input, signal), input.stop)[Symbol.asyncIterator]();
         try {
           let next = await iterator.next();
           if (next.done) throw new HttpError(502, '模型未返回数据');
@@ -246,16 +246,22 @@ export function gateway({agent, schoolSession, key, keys, adminToken, label, lis
             response.writeHead(200, {'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no'});
             for (const frame of result.start(next.value.usage)) await writeFrame(response, frame, signal);
           }
-          let combined = '';
+          let combined = '', reasoning = '';
           for (; !next.done; next = await iterator.next()) {
             const event = next.value;
+            if (event.reasoning && format === 'openai') {
+              if (input.stream) await writeFrame(response, result.reasoning(event.reasoning), signal);
+              else reasoning += event.reasoning;
+            }
             if (event.text) {
               if (input.stream) await writeFrame(response, result.text(event.text), signal);
               else combined += event.text;
             }
             if (event.finish) {
-              if (!input.stream) return json(response, 200, result.result(combined, event.finish, event.usage, event.stopSequence, event.toolCalls));
-              if (event.toolCalls) await writeFrame(response, result.toolCalls(event.toolCalls), signal);
+              if (!input.stream) return json(response, 200, result.result(combined, event.finish, event.usage, event.stopSequence, event.toolCalls, reasoning));
+              if (event.toolCalls) {
+                for (const frame of result.toolCalls(event.toolCalls)) await writeFrame(response, frame, signal);
+              }
               for (const frame of result.end(event.finish, event.usage, input.includeUsage, event.stopSequence)) {
                 await writeFrame(response, frame, signal);
               }

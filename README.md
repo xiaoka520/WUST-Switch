@@ -1,6 +1,6 @@
 # WUSTSwitch
 
-将武汉科技大学 HiAgent 的文本模型暴露为 OpenAI Chat Completions、Anthropic Messages 和 Gemini GenerateContent。Web UI 管理学校会话、查看模型和 token 配置、复制接口地址。CLI 提供相同的连接和模型管理入口。
+将武汉科技大学 HiAgent 的模型服务接入 OpenAI Chat Completions、Anthropic Messages 和 Gemini GenerateContent。Web UI 管理学校会话、查看模型和 token 配置、复制接口地址。CLI 提供相同的连接和模型管理入口。
 
 ## 启动
 
@@ -12,6 +12,16 @@ npm start
 ```
 
 打开 [Web 面板](http://127.0.0.1:8766/)，用 `node src/cli.js admin-token` 获取管理令牌并解锁。点「学校登录」，输入学校账号、密码，网关会尝试自动完成滑块校验。如果校验失败，按面板提示手动拖动滑块继续当前登录。若学校要求二次验证，请继续输入验证码。登录成功后，可以在面板查看模型，并点击「生成网关 API 密钥」。三个模型接口均使用这个密钥。
+
+### 模型专用密钥
+
+WS 通过学校的 `/api/aigw/v1/chat/completions` 推理，校外访问同时使用学校登录会话。客户端继续使用网关生成的 API 密钥。学校账号 AK/SK 只用于可选诊断，无需配置在网关中。
+
+模型目录展示学校已发布的模型。推理时，WS 只复用当前工作区内以 `WS-` 开头、仅绑定目标模型且未绑定路由的模型密钥。密钥由 HiAgent 保存，WS 在内存中读取并核对绑定。切换账号后会重新查询。
+
+默认不创建额外凭据。个人空间需要新模型时，可用 `WS_AUTO_MODEL_KEYS=1 npm start` 启动。Docker Compose 在 `.env` 中设置 `WS_AUTO_MODEL_KEYS=1` 后运行 `docker compose up -d --build`。启用后，持有网关 API 密钥的客户端首次请求某个没有对应密钥的模型时，会触发创建一个持久的单模型密钥。退出 WS 不会删除学校端的模型密钥。
+
+### 面板与通行密钥
 
 面板默认仅本机可访问。直接运行时，解锁面板后可在「连接管理」切换「允许局域网访问面板」。设置立即生效并在重启后保留。开启后，其他设备可打开 `http://<宿主机地址>:8766/`。也可用 `WS_WEB_BIND_HOST` 在启动时指定监听地址。显式设置该变量时，以启动配置为准。
 
@@ -28,8 +38,24 @@ node src/cli.js cancel-login
 node src/cli.js otp
 node src/cli.js key
 node src/cli.js models
-node src/cli.js chat --model DeepSeek-V4.1-Flash '请只回复 OK'
+node src/cli.js chat --model Doubao-Seed-2.1-pro-thinking '请只回复 OK'
 ```
+
+### 检查 AK/SK 与学校登录的兼容性
+
+在已登录的实例上运行 `node src/cli.js check-aksk`，Docker 使用 `docker compose exec wustswitch node src/cli.js check-aksk`。命令先用 WS 已保存的学校会话查询模型广场，再提示隐藏输入 HiAgent 账号中心的 AccessKey ID 和 Secret。第二次请求使用同一会话并添加签名。密钥不落盘，不更改网关的日常登录和推理方式。会话过期时先在 WS 中刷新或登录。
+
+两次都请求 `/api/aigw` 的 `ListModelByPublic`，按[平台调用示例](https://hiagent.wust.edu.cn/platform/doc/api-sdk/api/hiagent-api-call-examples)使用默认租户参数 `X-Account-Id=1000000000`，比较模型广场全部类别首页的服务 ID（最多 30 条）。`/v1/models` 只列文本生成模型。两次查询都成功只能说明允许同时携带这两种凭据，无法验证 AK/SK 能否独立登录或服务端是否校验了签名。
+
+**旧体验中心的对照诊断**会在个人空间创建一个临时对话，消耗一次推理用量，并在结束时尝试清理该对话。
+
+```sh
+node src/cli.js check-aksk --test-tools --model Doubao-Seed-2.1-pro-thinking
+```
+
+命令只将随机函数名写入签名 `Chat` 请求的 `tools` 和 `tool_choice`。它直接检查 SSE 中的 `delta.tool_calls`，不向模型注入工具提示、不解析 XML、不执行工具。退出码 0 表示调用名称和参数都正确，2 表示完整推理没有产生符合要求的调用，1 表示请求或验证出错。此命令只验证旧体验中心的 Chat 接口，结果不代表网关的原生推理能力。详见[个人空间实测记录](docs/hiagent-tools.md)。
+
+### 学校登录与续期
 
 在交互终端运行 `login` 可直接输入学校账号、密码和二次验证码。`passkey` 引导完成学校通行密钥登记，登记后网关会尝试用它自动续期。`login --passkey` 可直接登录，无需设置或输入网关口令。学校要求额外身份验证时，在交互终端或面板按提示完成。旧版软件密钥优先通过学校个人中心的设备归属核对迁移。若已有记录保存了 HiAgent 工作空间，首次通行密钥登录会以其中的用户 ID 为预期身份，确认一致后完成绑定。缺少可核对身份的旧密钥会提示重新登记。网关将通行密钥和学校 Cookie 以 AES-256-GCM 加密后保存，文件权限为 `0600`。主密钥自动生成于状态目录旁的 `.wustswitch.credentials-key`，也可用 `WS_CREDENTIAL_KEY_FILE` 指定独立文件，启动和续期均无需输入保护口令。只有学校会话通过校验后，`key` 才生成或显示网关 API 密钥。CLI 与面板共用同一个会话和 API 密钥。
 
@@ -45,9 +71,10 @@ node src/cli.js chat --model DeepSeek-V4.1-Flash '请只回复 OK'
 | `WS_WEB_PORT` / `WS_WEB_BIND_HOST` | 直接运行时的 Web UI 端口和监听地址，默认 `127.0.0.1:8766` |
 | `WS_API_ORIGIN` | 面板展示的 API 地址，可填 API 的 HTTPS 反代地址，例如 `https://api.example.com` |
 | `WS_AUTH_TRACE=1` | 记录脱敏的学校认证跳转，仅含站点、路径、状态码、固定指令和 Cookie 数量 |
-| `WS_API_TRACE=1` | 记录工具解析失败类别、已声明的工具名和网关异常类型，便于排查调用失败 |
+| `WS_API_TRACE=1` | 记录异常类型和源码位置，便于排查调用失败 |
 | `WS_STATE_DIR` | 覆盖状态目录 `.wustswitch/` |
 | `WS_CREDENTIAL_KEY_FILE` | 凭据主密钥文件，标准 Base64 编码的 32 字节随机密钥。省略时自动生成，需与状态数据分别保存 |
+| `WS_AUTO_MODEL_KEYS=1` | 在个人空间按需创建单模型专用密钥，默认关闭 |
 | `WS_WORKSPACE_ID` | 自动发现失败时指定 HiAgent 工作空间 ID |
 
 ## Docker Compose
@@ -83,11 +110,9 @@ OpenAI 和 Anthropic 默认返回 SSE，显式传 `"stream": false` 时返回完
 
 网关等待 HiAgent 推理响应和后续数据的空闲上限为 120 秒。每次收到上游数据后重新开始计时。
 
-每次模型请求结束后，网关会在后台删除本次请求新建的 HiAgent 会话。客户端仍保存自己的历史，并在下一次请求中传回上下文。清理失败会写入网关日志。
+WS 将系统提示、多轮对话、工具定义、调用 ID 和工具结果按结构化消息发送到学校模型网关。客户端保存历史。网关不再创建体验中心会话，也不会把正文中的 XML 转成工具调用。旧版本留下的 `WUSTSwitch` 同名会话可用 `node src/cli.js cleanup-history` 预览，添加 `--apply` 会删除所有匹配的会话，包括手工创建的同名会话。
 
-更新或停止仍在使用旧版的网关后，运行 `node src/cli.js cleanup-history` 可预览当前 HiAgent 工作区内标题恰好为 `WUSTSwitch` 的会话数量。加 `--apply` 会删除全部匹配项，包括手动创建的同名会话。新请求创建的会话使用 `WUSTSwitch 临时会话` 标题。
-
-当前兼容范围为文本、系统提示、常规采样参数、输出长度与停止序列。停止序列由网关在输出端截断，上游用量仍按真实推理统计。多模态与 OpenAI Responses 不在当前实现中。HiAgent 模型体验的单次调用以一条用户消息启动。网关创建独立会话，并将历史消息和工具结果按顺序编码为文本。由代理创建的会话会显示在 HiAgent 的体验记录中。
+三种协议均支持函数工具、流式与非流式回复，以及用户消息中的 Base64 图片。OpenAI 使用 `image_url` 的 data URL，Anthropic 使用 `image.source`，Gemini 使用 `inlineData`。请求体上限为 8 MiB，包含 Base64 编码开销。当前不支持远程图片 URL、音视频和 OpenAI Responses。停止序列在网关输出端截断。OpenAI 的思考增量通过 `reasoning_content` 单独返回。
 
 在 DeepSeek Harness 中用 `openai-completions` 导入，Base URL 填 API 地址加 `/v1`。OpenAI 接口支持已声明的函数工具、`tool_choice` 和 `role: tool` 回传，流式和非流式响应都可返回 `tool_calls`。网关转接模型的调用，终端命令由 DSH 按其权限和审批规则执行。`reasoning_effort` 会映射到模型列出的同名等级，其余情况使用模型默认值。
 

@@ -347,3 +347,32 @@ test('准备另一登录与取消任务保留当前账号的分层状态和业�
   assert.equal(session.jar, jar);
   assert.deepEqual((await session.publicState()).layers, active.layers);
 });
+
+test('模型密钥只发往推理地址，307 续期后重试，密钥被拒绝不会清除学校会话', async t => {
+  const {session} = await setup(t, {passkey: false});
+  schoolMock(t);
+  assert.equal(await session.renew(), true);
+  const workspace = await session.workspace();
+  const path = '/api/aigw/v1/chat/completions';
+  const opts = {workspace, modelKey: 'fixture-only', retryOnRenewal: true};
+  await assert.rejects(session.request('/api/aigw', {}, opts), {status: 400});
+  await assert.rejects(session.request(path, {}, {...opts, workspace: 'other'}), {status: 409});
+  let count = 0;
+  t.mock.method(session, 'renew', async () => {
+    session.status = 'ready';
+    return true;
+  });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url.href, hiagent + path);
+    assert.equal(options.headers.get('Authorization'), 'Bearer fixture-only');
+    assert.equal(options.redirect, 'manual');
+    count++;
+    if (count === 1) return new Response(null, {status: 307, headers: {Location: login}});
+    if (count === 2) return Response.json({ok: true});
+    return Response.json({}, {status: 401});
+  });
+  assert.deepEqual(await session.request(path, {}, opts), {ok: true});
+  await assert.rejects(session.request(path, {}, opts), /拒绝模型密钥/);
+  assert.equal(session.renew.mock.callCount(), 1);
+  assert.equal(session.status, 'ready');
+});

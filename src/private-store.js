@@ -39,12 +39,12 @@ export class CredentialStore {
     } catch { throw new HttpError(503, '凭据主密钥无法读取，请恢复原主密钥文件'); }
   }
 
-  async read(file) {
+  async read(file, {migrate = true} = {}) {
     const saved = await readPrivate(file);
     if (!saved) return null;
     if (saved.format !== 'wustswitch-aes-256-gcm-v1') {
       // Migrate older local files atomically, retaining their identity metadata.
-      await this.save(file, saved);
+      if (migrate) await this.save(file, saved);
       return saved;
     }
     this.#keyRequired = true;

@@ -26,7 +26,7 @@
       <div class="column">
         <section class="card catalog">
           <div class="section-head">
-            <div><h2>可用模型</h2><p id="catalog-info">连接后读取上游模型清单</p></div>
+            <div><h2>模型目录</h2><p id="catalog-info">连接后读取上游模型清单</p></div>
             <button class="secondary" id="refresh" type="button" disabled>刷新列表</button>
           </div>
           <div class="table-scroll">
@@ -35,7 +35,7 @@
               <tbody id="models"><tr><td colspan="5" class="placeholder">学校登录后加载模型</td></tr></tbody>
             </table>
           </div>
-          <p id="catalog-note" hidden>多模态为 HiAgent 登记能力，网关聊天 API 当前接收文本。</p>
+          <p id="catalog-note" hidden>多模态为 HiAgent 登记能力。网关接受文本和 Base64 图片，推理需要对应的 WS- 模型密钥。</p>
         </section>
 
         <section class="card API">
