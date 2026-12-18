@@ -770,7 +770,9 @@ export class SchoolSession {
       if (!renewed || !retryOnRenewal) throw new HttpError(503, this.#lastError?.message ?? '会话已续期，请重试当前请求');
       response = await send();
     }
-    if (options.modelKey && [400, 413, 422, 429].includes(response.status)) {
+    if (options.modelKey && ([400, 413, 422, 429].includes(response.status) ||
+        (response.status === 404 && url.pathname.endsWith('/responses')) ||
+        (response.status === 500 && url.pathname.endsWith('/embeddings')))) {
       throw await inferenceError(response);
     }
     if (!response.ok) {
@@ -1000,6 +1002,10 @@ export async function inferenceError(response) {
       [/\btpm\b|tokens?[ _-]*per[ _-]*minute/i, '每分钟 Token 数超限'],
       [/\brpm\b|requests?[ _-]*per[ _-]*minute/i, '每分钟请求数超限']
     ] : [
+      [/has not activated web search/i, '当前上游账号未开通联网搜索，请关闭 web_search 或改用客户端搜索工具'],
+      [/audio input is not supported/i, '当前模型不支持音频输入，可改用 Doubao-Seed-2.1-lite'],
+      [/input (?:slice )?type not support/i, '向量服务不接受该输入类型，请使用文本或文本数组'],
+      [/does not support n > 1.*logprobs/i, '该模型不支持多候选或概率输出'],
       [/context_length|context window|上下文/i, '上下文超限'],
       [/response_format|json_schema/i, '请检查结构化输出设置'],
       [/thinking|reasoning_effort/i, '请检查思考设置'],
@@ -1007,6 +1013,10 @@ export async function inferenceError(response) {
     ];
     detail = rules.find(([pattern]) => pattern.test(info))?.[1] ?? '';
   } catch { /* A non-JSON error still has a useful HTTP status. */ }
+  if (response.status === 404 || response.status === 500) {
+    if (detail) return new HttpError(400, detail);
+    return new HttpError(502, 'HiAgent 拒绝模型请求（HTTP ' + response.status + '）');
+  }
   const message = limited ? 'HiAgent 拒绝模型请求（HTTP 429）' : 'HiAgent 不接受此次推理参数';
   const error = new HttpError(response.status, message + (detail ? '，' + detail : ''));
   if (limited && retry && (/^\d{1,10}$/.test(retry) || new Date(retry).toUTCString() === retry && Number.isFinite(Date.parse(retry)))) {

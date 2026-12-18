@@ -72,13 +72,15 @@ export async function runtime(directory) {
       row.lastAt = Date.now();
       if (status >= 400) row.errors++;
       const count = n => Number.isSafeInteger(n) && n >= 0 ? n : 0;
-      row.input += count(usage?.prompt_tokens ?? usage?.input_tokens ?? usage?.input);
-      row.output += count(usage?.completion_tokens ?? usage?.output_tokens ?? usage?.output);
-      const cached = usage?.prompt_tokens_details?.cached_tokens ?? usage?.input_tokens_details?.cached_tokens ??
-        usage?.cache_read_input_tokens ?? usage?.cached;
-      if (cached != null) {
-        row.measured += count(usage.prompt_tokens ?? usage.input_tokens ?? usage.input);
-        row.cached += count(cached);
+      // HiAgent emits both token dialects and fills the unused one with zeros.
+      const input = count(usage?.input_tokens) || count(usage?.prompt_tokens) || count(usage?.input);
+      row.input += input;
+      row.output += count(usage?.output_tokens) || count(usage?.completion_tokens) || count(usage?.output);
+      const cached = [usage?.input_tokens_details?.cached_tokens, usage?.prompt_tokens_details?.cached_tokens,
+        usage?.cache_read_input_tokens, usage?.cached].filter(n => Number.isSafeInteger(n) && n >= 0);
+      if (cached.length && input) {
+        row.measured += input;
+        row.cached += Math.min(input, Math.max(...cached));
       }
       rows.set(model, row);
       pending = pending.then(() => savePrivate(file, Object.fromEntries(rows))).catch(() => console.warn('用量保存失败'));

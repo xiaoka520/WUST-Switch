@@ -133,7 +133,7 @@ curl http://127.0.0.1:8765/v1/responses -H "Authorization: Bearer $WS_API_KEY" \
   -d '{"model":"Doubao-Seed-2.1-pro-thinking","input":"你好","stream":true}'
 ```
 
-**Embeddings** 从 OpenAI 模型列表中选择 `type` 为 `embeddings` 的模型。支持单条文本、文本数组和 `encoding_format` 为 `float` 或 `base64` 的非流式响应。WS 从学校取得浮点向量后按需转为小端 Float32 的 Base64。学校端实测 `Doubao-embedding` 每条文本返回 2560 维。目录另有 `doubao-embedding-vision`，文本输入实测 2048 维。学校拒绝了图片对象，暂不能用它对图片做向量化。
+**Embeddings** 从 OpenAI 模型列表中选择 `type` 为 `embeddings` 的模型。支持单条文本、文本数组和 `encoding_format` 为 `float` 或 `base64` 的非流式响应。WS 从学校取得浮点向量后按需转为小端 Float32 的 Base64。学校端实测 `Doubao-embedding` 每条文本返回 2560 维。目录另有 `doubao-embedding-vision`，文本输入实测 2048 维。学校的标准向量接口拒绝了单图片对象、图片数组和图文混合输入，另测多模态向量专用路径返回 404，暂不能用它对图片做向量化。
 
 ```sh
 curl http://127.0.0.1:8765/v1/embeddings -H "Authorization: Bearer $WS_API_KEY" \
@@ -142,6 +142,12 @@ curl http://127.0.0.1:8765/v1/embeddings -H "Authorization: Bearer $WS_API_KEY" 
 ```
 
 以上示例的 `WS_API_KEY` 是客户端保存的网关 API 密钥。两个端点也可使用 `/openai/v1/` 前缀。
+
+### Responses 兼容性实测
+
+2026-12-18，个人空间列出的七款文本生成模型均按要求返回了指定函数名和参数。DeepSeek V4 Pro 与 V4.1 Flash 还通过了多轮验证，模型准确复述了通过 `function_call_output` 回传的随机码。
+
+同一空间下，DeepSeek V4.1 Flash、豆包 Seed 2.1 Lite 和 Pro Thinking 强制使用 `web_search` 时都提示上游账号未开通搜索。使用客户端自己的搜索工具不依赖这一项权限。仅有 `web_fetch` 的客户端可以读取已知地址，不等于具备网页搜索能力。
 
 ### 重排与图像生成
 
@@ -193,7 +199,7 @@ Gemini 请求中的每个媒体片段可按以下格式填写，`data` 只放 Ba
 
 OpenAI 普通流式工具请求按分片返回参数。请等到收到 `finish_reason: "tool_calls"` 后再执行。请求包含严格模式工具或停止序列时，WS 会先收齐参数。Chat Completions 转换链路用 Ajv 在独立线程校验工具参数，不解析远程引用，不校验 format。Responses 保留原生事件。工具的执行和授权仍由客户端负责。DSH 读取图片请使用专门的图片工具，普通 read 只能读文本。
 
-Chat Completions 可透传 n、logprobs 和 top_logprobs，暂不与函数工具混用。学校豆包推理模型实测 n=2 只返回一个结果，启用 logprobs 返回 400。
+Chat Completions 可透传 n、logprobs 和 top_logprobs，暂不与函数工具混用。实测 DeepSeek V4.1 Flash、豆包 Seed 2.1 Lite 和豆包 1.5 Pro 32K 都能返回 logprobs，但 n=2 仍只返回一个结果。豆包 Seed 2.1 Pro Thinking 启用 logprobs 返回 400。
 
 学校明确返回 429 且尚未开始输出时，WS 最多重试两次。额度不足或建议等待超过 15 秒会直接返回。收到 429 时，优先按响应头 `Retry-After` 等待。WS 只在学校返回可识别的信息时提示并发、请求频率、Token 频率或额度限制。
 
