@@ -13,8 +13,17 @@ node src/cli.js cancel-login
 node src/cli.js otp
 node src/cli.js key
 node src/cli.js models
+node src/cli.js usage
+node src/cli.js keys
+node src/cli.js key-add 笔记本
+node src/cli.js key-revoke 附加密钥ID
+node src/cli.js check-model --model Doubao-Seed-2.1-pro-thinking
 node src/cli.js chat --model Doubao-Seed-2.1-pro-thinking '请只回复 OK'
 ```
+
+面板「附加 API 密钥」与 CLI 可为各客户端分别发放密钥。附加密钥仅显示一次，网关只保存其摘要，权限与主密钥一致。撤销后新请求立即失效。主密钥仍可在登录后查看。
+
+「请求与用量」按模型统计请求、错误、输入输出 Token、缓存命中率和最近状态。统计保存在状态目录的 `usage.json`，不记录消息内容。上游未返回用量的请求只计次数。命中率只统计有缓存数据的请求。不同学校账号共用该实例的累计数据。需要主动验证时，`check-model` 会发出一次真实请求，消耗用量并可能按需创建密钥。图像模型会生成一张图。
 
 ## 学校登录与续期
 
@@ -28,7 +37,7 @@ node src/cli.js chat --model Doubao-Seed-2.1-pro-thinking '请只回复 OK'
 
 ## 模型专用密钥
 
-WS 通过学校的 `/api/aigw/v1/chat/completions` 推理，校外访问同时使用学校登录会话。客户端继续使用网关生成的 API 密钥。学校账号 AK/SK 只用于可选诊断，无需配置在网关中。
+WS 通过学校的 `/api/aigw/v1/` 原生接口推理，校外访问同时使用学校登录会话。客户端继续使用网关生成的 API 密钥。学校账号 AK/SK 只用于可选诊断，无需配置在网关中。
 
 模型目录展示学校已发布的模型。推理时，WS 只复用当前工作区内以 `WS-` 开头、仅绑定目标模型且未绑定路由的模型密钥。密钥由 HiAgent 保存，WS 在内存中读取并核对绑定。切换账号后会重新查询。
 
@@ -55,6 +64,8 @@ WS 通过学校的 `/api/aigw/v1/chat/completions` 推理，校外访问同时�
 | `WS_CREDENTIAL_KEY_FILE` | 凭据主密钥文件，标准 Base64 编码的 32 字节随机密钥。省略时自动生成，需与状态数据分别保存 |
 | `WS_MAX_BODY_MIB` | 单次模型请求大小上限，默认 256 MiB，可设置为 1 至 256 的整数。管理接口仍为 8 MiB |
 | `WS_AUTO_MODEL_KEYS=0` | 关闭个人空间的按需创建功能，默认开启 |
+| `WS_CONCURRENCY` | 同时处理的推理请求数，默认 4。最多等待 32 个请求，超出返回 429 |
+| `WS_MODEL_ALIASES` | 模型别名 JSON，例如 `{"doubao":"Doubao-Seed-2.1-pro-thinking"}`。别名与原模型使用相同的学校密钥 |
 | `WS_WORKSPACE_ID` | 自动发现失败时指定 HiAgent 工作空间 ID |
 
 ## Docker Compose
@@ -69,6 +80,11 @@ docker compose exec -T wustswitch node src/cli.js admin-token
 ```sh
 docker compose exec -T wustswitch node src/cli.js key
 docker compose exec -T wustswitch node src/cli.js models
+node src/cli.js usage
+node src/cli.js keys
+node src/cli.js key-add 笔记本
+node src/cli.js key-revoke 附加密钥ID
+node src/cli.js check-model --model Doubao-Seed-2.1-pro-thinking
 ```
 
 ### 局域网访问
@@ -97,13 +113,55 @@ Web UI 经过公网访问时，请通过保留原始 Host 的 HTTPS 反向代理
 
 ## API
 
-| 客户端 | 文本生成 | 模型列表 | 密钥请求头 |
+| 客户端 | 推理接口 | 模型列表 | 密钥请求头 |
 | --- | --- | --- | --- |
-| OpenAI | `POST /v1/chat/completions` | `GET /v1/models` | `Authorization: Bearer <key>` |
+| OpenAI | `POST /v1/chat/completions`、`POST /v1/responses`、`POST /v1/embeddings` | `GET /v1/models` | `Authorization: Bearer <key>` |
 | Anthropic | `POST /v1/messages` | `GET /v1/models`，附 `anthropic-version` | `x-api-key` |
 | Gemini | `POST /v1beta/models/{model}:generateContent` 或 `streamGenerateContent?alt=sse` | `GET /v1beta/models` | `x-goog-api-key` |
 
-OpenAI 和 Anthropic 默认返回 SSE，显式传 `"stream": false` 时返回完整 JSON。Gemini 由 `generateContent` 和 `streamGenerateContent` 路径选择响应方式。CLI `chat` 默认流式输出，可用 `--no-stream` 一次性输出。OpenAI 可在 `stream_options` 请求流结束用量。Anthropic 流开始时上游尚未提供输入用量，最终的 `message_delta` 会补上上游返回的 token 统计。Anthropic 还可用明确区分协议的 `/anthropic/v1/models` 和 `/anthropic/v1/messages`。
+OpenAI Chat Completions 和 Anthropic 默认返回 SSE，显式传 `"stream": false` 时返回完整 JSON。Gemini 由 `generateContent` 和 `streamGenerateContent` 路径选择响应方式。CLI `chat` 默认流式输出，可用 `--no-stream` 一次性输出。OpenAI Chat Completions 可在 `stream_options` 请求流结束用量。Anthropic 流开始时上游尚未提供输入用量，最终的 `message_delta` 会补上上游返回的 token 统计。Anthropic 还可用明确区分协议的 `/anthropic/v1/models` 和 `/anthropic/v1/messages`。
+
+**Responses** 默认返回 JSON，传 `"stream": true` 获取原生 SSE 事件。WS 保留工具参数增量、调用 ID、思考摘要和用量。默认 `store=false`，建议客户端自行保存历史，将上一轮输出和对应的 `function_call_output` 放入下一轮 `input`。豆包实测可用 `store:true` 保存响应，再用 `previous_response_id` 续聊。学校查询接口实测为 404，WS 为明确指定 `store:true` 的请求提供本机内存缓存，按网关密钥和空间隔离，重启清空。最长一小时，最多 128 项、合计 32 MiB，单项超过 8 MiB 不缓存。
+
+- `GET /v1/responses/{id}` 查询本地记录。
+- `DELETE /v1/responses/{id}` 仅删除本地记录，无法删除学校留存。
+- `POST /v1/responses/{id}/cancel` 中止本地正在转发的流，不保证学校停止计费。学校测试中的后台请求同步完成。
+
+```sh
+curl http://127.0.0.1:8765/v1/responses -H "Authorization: Bearer $WS_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"Doubao-Seed-2.1-pro-thinking","input":"你好","stream":true}'
+```
+
+**Embeddings** 从 OpenAI 模型列表中选择 `type` 为 `embeddings` 的模型。支持单条文本、文本数组和 `encoding_format` 为 `float` 或 `base64` 的非流式响应。WS 从学校取得浮点向量后按需转为小端 Float32 的 Base64。学校端实测 `Doubao-embedding` 每条文本返回 2560 维。目录另有 `doubao-embedding-vision`，文本输入实测 2048 维。学校拒绝了图片对象，暂不能用它对图片做向量化。
+
+```sh
+curl http://127.0.0.1:8765/v1/embeddings -H "Authorization: Bearer $WS_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"Doubao-embedding","input":["武汉","科技"],"encoding_format":"float"}'
+```
+
+以上示例的 `WS_API_KEY` 是客户端保存的网关 API 密钥。两个端点也可使用 `/openai/v1/` 前缀。
+
+### 重排与图像生成
+
+使用相同的 API 密钥。通过 `GET /v1/models/{id}` 查询单个模型。重排模型的 `type` 为 `reranking`，图像模型为 `vision`。
+
+```sh
+curl http://127.0.0.1:8765/v1/rerank -H "Authorization: Bearer $WS_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"rerank","query":"武汉","documents":["苹果","武汉科技大学"],"top_n":1}'
+
+curl http://127.0.0.1:8765/v1/images/generations -H "Authorization: Bearer $WS_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"Doubao-Seedream-5.0-lite","prompt":"白桌上的蓝色杯子","size":"2K","n":1}'
+```
+
+### 文档和 Token 估算
+
+支持 OpenAI 的 `file.file_data`、Responses 的 `input_file.file_data`、Anthropic 的 `document.source` 和 Gemini 的 `inlineData`。将文本文件或 PDF 以 Base64 放入消息，单个文档最多 24 MiB。PDF 在本地提取文字，最多 500 页，不包含图片、排版或 OCR。扫描件建议转成图片。
+
+`POST /v1/messages/count_tokens`、`POST /v1beta/models/{model}:countTokens` 和 `POST /v1/responses/input_tokens` 使用本地 o200k_base 估算文本，不包含真实视觉成本。响应头 `X-WS-Token-Estimate` 标明算法，实际用量以模型服务为准。
 
 网关等待 HiAgent 推理响应和后续数据的空闲上限为 120 秒。每次收到上游数据后重新开始计时。
 
@@ -111,7 +169,7 @@ WS 将系统提示、多轮对话、工具定义、调用 ID 和工具结果按�
 
 三种协议均支持函数工具、流式与非流式回复，以及用户消息中的 Base64 图片。OpenAI 使用 `image_url` 的 data URL，Anthropic 使用 `image.source`，Gemini 使用 `inlineData`。模型请求体默认上限为 256 MiB，包含 Base64 编码开销。停止序列在网关输出端截断。OpenAI 的思考增量通过 `reasoning_content` 单独返回。
 
-在 DeepSeek Harness 中用 `openai-completions` 导入，Base URL 填 API 地址加 `/v1`。OpenAI 接口支持已声明的函数工具、`tool_choice` 和 `role: tool` 回传，流式和非流式响应都可返回 `tool_calls`。网关转接模型的调用，终端命令由 DSH 按其权限和审批规则执行。
+在 DeepSeek Harness 中用 `openai-completions` 或 `openai-responses` 导入，Base URL 填 API 地址加 `/v1`。OpenAI 接口支持已声明的函数工具、`tool_choice` 和 `role: tool` 回传，流式和非流式响应都可返回 `tool_calls`。网关转接模型的调用，终端命令由 DSH 按其权限和审批规则执行。
 
 ### 模型能力与参数
 
@@ -119,15 +177,17 @@ WS 将系统提示、多轮对话、工具定义、调用 ID 和工具结果按�
 
 | 功能 | 用法 |
 | --- | --- |
-| 思考控制 | OpenAI 使用 `reasoning_effort` 或 `thinking.type`。WS 会转发请求的等级，即使学校目录没有列出它。Anthropic 可使用 `thinking.type` 和 `output_config.effort`。Gemini 使用 `thinkingConfig.thinkingLevel`，或设置 `thinkingBudget` 为 0 关闭、-1 自动。暂不支持精确预算。 |
+| 思考控制 | OpenAI 使用 `reasoning_effort` 或 `thinking.type`。WS 会转发请求的等级，即使学校目录没有列出它。Anthropic 可使用 `thinking.type` 和 `output_config.effort`。Gemini 使用 `thinkingConfig.thinkingLevel`，或设置 `thinkingBudget` 为 0 关闭、-1 自动。正数预算会按 `thinking.budget_tokens` 转发。学校接收该字段不代表会严格执行预算。Anthropic 开启思考后可收到 thinking 内容块，WS 不生成厂商签名。 |
 | 结构化输出 | OpenAI 使用 `response_format` 的 `json_object` 或 `json_schema`。Anthropic 使用 `output_config.format`。Gemini 使用 `responseMimeType: "application/json"`，可附带 `responseJsonSchema`。 |
 | 远程图片 | OpenAI 的 `image_url.url` 和 Anthropic 的 URL 图片源可填写 HTTP(S) 地址。WS 把地址发给学校，不会自行下载。 |
 | 音视频输入 | OpenAI 入口实验性转发 `input_audio`（Base64 WAV、MP3）和 `video_url`（HTTP(S) 地址或 MP4、WebM 数据 URL）。学校端支持情况待验证。 |
 | 用量 | OpenAI 流式请求设置 `stream_options.include_usage=true`。WS 保留学校返回的缓存、推理等用量明细。缺少明细时无法判断实际命中率。 |
 
-OpenAI 普通流式工具请求按分片返回参数。请等到收到 `finish_reason: "tool_calls"` 后再执行。请求包含严格模式工具或停止序列时，WS 会先收齐参数。网关检查工具名、必填项、常见类型和枚举，客户端仍需按完整 Schema 校验并执行权限检查。
+OpenAI 普通流式工具请求按分片返回参数。请等到收到 `finish_reason: "tool_calls"` 后再执行。请求包含严格模式工具或停止序列时，WS 会先收齐参数。Chat Completions 转换链路用 Ajv 在独立线程校验工具参数，不解析远程引用，不校验 format。Responses 保留原生事件。工具的执行和授权仍由客户端负责。DSH 读取图片请使用专门的图片工具，普通 read 只能读文本。
 
-收到 429 时，优先按响应头 `Retry-After` 等待。WS 只在学校返回可识别的信息时提示并发、请求频率、Token 频率或额度限制。当前未提供 Responses 和 Embeddings 接口。
+Chat Completions 可透传 n、logprobs 和 top_logprobs，暂不与函数工具混用。学校豆包推理模型实测 n=2 只返回一个结果，启用 logprobs 返回 400。
+
+学校明确返回 429 且尚未开始输出时，WS 最多重试两次。额度不足或建议等待超过 15 秒会直接返回。收到 429 时，优先按响应头 `Retry-After` 等待。WS 只在学校返回可识别的信息时提示并发、请求频率、Token 频率或额度限制。
 
 OpenAI 格式的模型列表提供 `supported_reasoning_efforts`、`default_reasoning_effort` 和 `reasoning_enabled_by_default` 扩展字段。客户端可以用 `supported_reasoning_efforts` 生成等级选项，再通过聊天请求里的 `reasoning_effort` 提交选择。字段缺失表示 HiAgent 目录未提供该项。支持等级的模型也会通过 `supported_parameters` 声明 `reasoning_effort`，供 Chatbox 等客户端识别推理能力。
 
@@ -146,7 +206,7 @@ OpenAI 格式的模型列表提供 `supported_reasoning_efforts`、`default_reas
 
 在已登录的实例上运行 `node src/cli.js check-aksk`，Docker 使用 `docker compose exec wustswitch node src/cli.js check-aksk`。命令先用 WS 已保存的学校会话查询模型广场，再提示隐藏输入 HiAgent 账号中心的 AccessKey ID 和 Secret。第二次请求使用同一会话并添加签名。密钥不落盘，不更改网关的日常登录和推理方式。会话过期时先在 WS 中刷新或登录。
 
-两次都请求 `/api/aigw` 的 `ListModelByPublic`，按[平台调用示例](https://hiagent.wust.edu.cn/platform/doc/api-sdk/api/hiagent-api-call-examples)使用默认租户参数 `X-Account-Id=1000000000`，比较模型广场全部类别首页的服务 ID（最多 30 条）。`/v1/models` 只列文本生成模型。两次查询都成功只能说明允许同时携带这两种凭据，无法验证 AK/SK 能否独立登录或服务端是否校验了签名。
+两次都请求 `/api/aigw` 的 `ListModelByPublic`，按[平台调用示例](https://hiagent.wust.edu.cn/platform/doc/api-sdk/api/hiagent-api-call-examples)使用默认租户参数 `X-Account-Id=1000000000`，比较模型广场全部类别首页的服务 ID（最多 30 条）。OpenAI 的 `/v1/models` 列出文本生成、向量、重排和图像模型，Anthropic 和 Gemini 的列表只列文本生成模型。两次查询都成功只能说明允许同时携带这两种凭据，无法验证 AK/SK 能否独立登录或服务端是否校验了签名。
 
 **旧体验中心的对照诊断**会在个人空间创建一个临时对话，消耗一次推理用量，并在结束时尝试清理该对话。
 

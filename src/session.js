@@ -17,6 +17,8 @@ const personal = school + '/personalInfo/personCenter/index.html';
 const modelsURL = hiagent + '/api/aigw?Action=ListModelByPublic&Version=2023-08-01&Region=cn-north-1';
 const modes = {'3': '短信验证码', '4': '企业微信验证码', '10': '安全令牌 OTP'};
 const codeNames = {'3': 'reAuthDynamicCodeType', '4': 'reAuthWChatDynamicCodeType'};
+const inferencePaths = new Set(['/api/aigw/v1/chat/completions', '/api/aigw/v1/responses', '/api/aigw/v1/embeddings', '/api/aigw/v1/rerank', '/api/aigw/v1/images/generations']);
+
 function inferenceTimeout() {
   const controller = new AbortController();
   let timer;
@@ -730,15 +732,15 @@ export class SchoolSession {
     await this.#ensure();
     const url = trustedURL(path, hiagent);
     if (url.origin !== hiagent || !url.pathname.startsWith('/api/')) throw new HttpError(400, 'HiAgent 地址错误');
-    if (modelKey && (url.pathname !== '/api/aigw/v1/chat/completions' || !workspace)) {
+    if (modelKey && (!inferencePaths.has(url.pathname) || url.search || !workspace)) {
       throw new HttpError(400, '模型密钥只能用于当前空间的推理接口');
     }
-    const timeout = stream ? inferenceTimeout() : undefined;
+    const timeout = stream || modelKey ? inferenceTimeout() : undefined;
     const options = {signal, stream, timeoutSignal: timeout?.signal, modelKey, workspace};
     let readingStream = false;
     try {
       const response = await this.#requestHiAgent(url, payload, options, retryOnRenewal);
-      if (timeout && response.headers.get('content-type')?.includes('text/event-stream') && response.body) {
+      if (stream && response.headers.get('content-type')?.includes('text/event-stream') && response.body) {
         timeout.refresh();
         readingStream = true;
         return readInferenceStream(response.body, timeout);

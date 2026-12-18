@@ -58,6 +58,10 @@ node src/cli.js admin-token
 
 保存后，新建对话发一句「你好」。收到回复就接入成功了。
 
+使用 **OpenAI Responses** 或 **Embeddings** 时，地址和密钥保持不变。聊天选文本生成模型，知识库向量化可以选 `Doubao-embedding`。重排和生图示例见[进阶指南](docs/guide.md#重排与图像生成)。
+
+面板可查看各模型用量和缓存命中率，也可以给不同设备分别创建、撤销附加密钥。
+
 使用 Anthropic 或 Gemini 的客户端，可以在面板「API 接入」中选择对应协议并复制地址。三种协议共用同一把网关 API 密钥。
 
 ## 常见问题

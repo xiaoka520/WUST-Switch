@@ -35,9 +35,15 @@
               <tbody id="models"><tr><td colspan="5" class="placeholder">学校登录后加载模型</td></tr></tbody>
             </table>
           </div>
-          <p id="catalog-note" hidden>多模态为 HiAgent 登记能力。网关接受文本和 Base64 图片，推理需要对应的 WS- 模型密钥。</p>
+          <p id="catalog-note" hidden>多模态为 HiAgent 登记能力。推理需要对应的 WS- 模型密钥。</p>
         </section>
 
+        <section class="card" id="usage" hidden>
+          <div class="section-head"><div><h2>请求与用量</h2><p id="queue"></p></div>
+            <button type="button" class="secondary" id="reload-usage">更新</button></div>
+          <div class="table-scroll"><table><thead><tr><th>模型</th><th>请求</th><th>失败</th><th>输入</th><th>输出</th><th>缓存命中</th><th>最近状态</th></tr></thead><tbody id="metrics"></tbody></table></div>
+          <p class="endpoint-note">累计用量取自上游返回的 Token 数。未提供缓存数据时显示 —。状态来自最近一次实际调用。</p>
+        </section>
         <section class="card API">
           <div class="section-head">
             <div><h2>API 接入</h2><p>选择客户端使用的协议并复制接口地址。</p></div>
@@ -125,6 +131,12 @@
                 </form>
               </details>
               <p id="credential" hidden>学校通行密钥名称 <code id="passkey-name"></code></p>
+              <details id="extra-keys">
+                <summary>附加 API 密钥</summary>
+                <p>各客户端可分开使用，权限与主密钥相同。新增后请立即复制，离开页面后无法再次查看。</p>
+                <div class="form-row"><input id="key-name" aria-label="密钥名称" placeholder="例如 笔记本" maxlength="64"><button type="button" id="add-key">新增</button></div>
+                <div id="key-list"></div>
+              </details>
               <div class="key-output" id="key-output" hidden>
                 <label for="key">网关 API 密钥</label>
                 <div class="form-row"><input id="key" type="password" readonly><button id="show-key" type="button" class="secondary">显示</button><button id="copy-key" type="button" class="secondary">复制密钥</button></div>

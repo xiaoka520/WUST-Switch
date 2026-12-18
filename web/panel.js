@@ -12,7 +12,7 @@ let authenticating = 0;
 let webAccess;
 
 const formats = {
-  openai: {base: '/v1', method: 'POST /chat/completions', header: 'Authorization: Bearer'},
+  openai: {base: '/v1', method: 'POST /chat/completions · /responses · /embeddings · /rerank · /images/generations', header: 'Authorization: Bearer'},
   anthropic: {base: '', method: 'POST /v1/messages', header: 'x-api-key'},
   gemini: {base: '/v1beta', method: 'POST /models/{model}:generateContent', header: 'x-goog-api-key'}
 };
@@ -123,8 +123,8 @@ function renderModels(list) {
     const row = rows.insertRow();
     const efforts = model.reasoningEfforts?.join(' / ') ||
       (typeof model.reasoningEnabledByDefault === 'boolean' ? '仅开关' : '—');
-    const modalities = model.multimodalInputs?.map(input => modalityNames[input]).filter(Boolean).join('、');
-    for (const value of [model.name, efforts, modalities === '' ? '纯文本' : modalities, model.context, model.output]) {
+    const modalities = ({embeddings:'向量模型',reranking:'重排',vision:'图像生成'})[model.type] ?? model.multimodalInputs?.map(input => modalityNames[input]).filter(Boolean).join('、');
+    for (const value of [model.id ?? model.name, efforts, modalities === '' ? '纯文本' : modalities, model.context, model.output]) {
       row.insertCell().textContent = value == null ? '—' : typeof value === 'number' ? number.format(value) : value;
     }
   }
@@ -396,11 +396,64 @@ get('web-access-switch').addEventListener('click', () => run(async () => {
   feedback(lan ? '已允许局域网访问。' : '已切回仅本机访问。请在运行网关的设备上打开面板。');
 }));
 
+async function showUsage() {
+  const usage = await call('/admin/usage');
+  get('usage').hidden = false;
+  get('queue').textContent = '运行中 ' + usage.active + ' / ' + usage.limit + ' · 排队 ' + usage.queued;
+  const rows = get('metrics');
+  rows.replaceChildren();
+  for (const [id, m] of Object.entries(usage.models).sort((a,b) => b[1].lastAt - a[1].lastAt)) {
+    const row = rows.insertRow();
+    row.title = new Date(m.lastAt).toLocaleString();
+    const hit = m.measured ? (100*m.cached/m.measured).toFixed(1) + '%' : '—';
+    for (const value of [id,m.requests,m.errors,m.input,m.output,hit,'HTTP ' + m.lastStatus]) {
+      row.insertCell().textContent = typeof value === 'number' ? number.format(value) : value;
+    }
+  }
+  if (!rows.rows.length) {
+    const empty = rows.insertRow().insertCell();
+    empty.colSpan = 7;
+    empty.textContent = '还没有调用记录';
+  }
+}
+async function showKeys() {
+  const keys = await call('/admin/keys');
+  get('key-list').replaceChildren(...keys.map(({name,id}) => {
+    const row = document.createElement('div');
+    row.className = 'label-row';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'secondary';
+    button.textContent = '撤销';
+    button.onclick = () => {
+      if (!confirm('撤销密钥「' + name + '」？使用它的客户端将无法继续请求。')) return;
+      void run(async () => {
+        await call('/admin/keys',{revoke:id});
+        get('key-output').hidden = true;
+        get('key').value = '';
+        await showKeys();
+      });
+    };
+    row.append(name,button);
+    return row;
+  }));
+}
+get('add-key').onclick = () => run(async () => {
+  const {key} = await call('/admin/keys',{name:get('key-name').value});
+  get('key-name').value = '';
+  get('key').value = key;
+  get('key-output').hidden = false;
+  feedback('附加密钥只显示一次，请立即复制。');
+  await showKeys();
+});
+get('extra-keys').ontoggle = () => { if (get('extra-keys').open) void run(showKeys); };
+get('reload-usage').onclick = () => run(showUsage);
 async function loadPanel() {
   const status = await call('/admin/status');
   get('admin-form').hidden = true;
   get('school-controls').hidden = false;
   setStatus(status);
+  await showUsage();
   if (ready) renderModels((await call('/admin/models')).models);
 }
 get('admin-form').addEventListener('submit', event => {

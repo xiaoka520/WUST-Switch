@@ -1,0 +1,147 @@
+import {createHash, randomBytes} from 'node:crypto';
+import {join} from 'node:path';
+import {setTimeout as wait} from 'node:timers/promises';
+import {HttpError} from './protocol.js';
+import {readPrivate, savePrivate} from './private-store.js';
+
+export function credentials(directory) {
+  const file = join(directory, 'gateway-key.json');
+  const digest = key => key && createHash('sha256').update(key).digest();
+  let current = readPrivate(file).then(data => data ?? {extra: []});
+  function update(fn) {
+    const old = current;
+    const writing = old.then(async data => {
+      const next = fn(data);
+      if (data !== next) await savePrivate(file, next);
+      return next;
+    });
+    current = writing.catch(() => old);
+    return writing;
+  }
+  const generate = () => 'ws_' + randomBytes(32).toString('base64url');
+  return {
+    async digest() { return digest((await current).key); },
+    async additional() { return ((await current).extra ?? []).map(k => Buffer.from(k.hash, 'hex')); },
+    async issue() { return (await update(data => data.key ? data : {...data, key: generate()})).key; },
+    async list() { return ((await current).extra ?? []).map(({id, name}) => ({id, name})); },
+    async add(name) {
+      if (typeof name !== 'string' || !name.trim() || name.length > 64) throw new HttpError(400, '请输入 1 至 64 字的名称');
+      const key = generate();
+      const item = {name: name.trim(), id: randomBytes(8).toString('hex'), hash: digest(key).toString('hex')};
+      await update(data => {
+        if ((data.extra?.length ?? 0) >= 100) throw new HttpError(400, '附加密钥已达上限');
+        return {...data, extra: [...(data.extra ?? []), item]};
+      });
+      return {key};
+    },
+    async revoke(id) {
+      await update(data => ({...data, extra: (data.extra ?? []).filter(k => k.id !== id)}));
+    }
+  };
+}
+
+export async function runtime(directory) {
+  const file = join(directory, 'usage.json');
+  const rows = new Map(Object.entries(await readPrivate(file) ?? {}));
+  let pending = Promise.resolve();
+  const limit = Number(process.env.WS_CONCURRENCY ?? 4);
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('WS_CONCURRENCY 必须为正整数');
+  const queue = [];
+  let active = 0;
+  return {
+    async enter(signal) {
+      signal.throwIfAborted();
+      if (active < limit) active++;
+      else {
+        if (queue.length >= 32) throw new HttpError(429, '网关等待队列已满');
+        await new Promise((resolve, reject) => {
+          const resume = () => { signal.removeEventListener('abort', cancel); resolve(); };
+          const cancel = () => { queue.splice(queue.indexOf(resume), 1); reject(signal.reason); };
+          queue.push(resume);
+          signal.addEventListener('abort', cancel, {once:true});
+        });
+      }
+      return () => { if (queue.length) queue.shift()(); else active--; };
+    },
+    status() { return {active, limit, queued: queue.length, models: Object.fromEntries(rows)}; },
+    record(model, status, usage) {
+      if (!model || status === 404 || status === 400 || (!rows.has(model) && rows.size >= 512)) return;
+      const row = rows.get(model) ?? {requests:0, errors:0, input:0, output:0, cached:0, measured:0};
+      row.requests++;
+      row.lastStatus = status;
+      row.lastAt = Date.now();
+      if (status >= 400) row.errors++;
+      const count = n => Number.isSafeInteger(n) && n >= 0 ? n : 0;
+      row.input += count(usage?.prompt_tokens ?? usage?.input_tokens ?? usage?.input);
+      row.output += count(usage?.completion_tokens ?? usage?.output_tokens ?? usage?.output);
+      const cached = usage?.prompt_tokens_details?.cached_tokens ?? usage?.input_tokens_details?.cached_tokens ??
+        usage?.cache_read_input_tokens ?? usage?.cached;
+      if (cached != null) {
+        row.measured += count(usage.prompt_tokens ?? usage.input_tokens ?? usage.input);
+        row.cached += count(cached);
+      }
+      rows.set(model, row);
+      pending = pending.then(() => savePrivate(file, Object.fromEntries(rows))).catch(() => console.warn('用量保存失败'));
+    }
+  };
+}
+
+// Only retry an explicit upstream rejection, before any inference data has been delivered.
+export async function retryLimited(send, signal) {
+  for (let i = 0;; i++) {
+    try { return await send(); }
+    catch (e) {
+      if (e.status !== 429 || i >= 2 || e.message.includes('额度不足')) throw e;
+      const seconds = e.retryAfter == null ? 2 ** i :
+        /^\d+$/.test(e.retryAfter) ? Number(e.retryAfter) : (Date.parse(e.retryAfter) - Date.now()) / 1000;
+      if (!Number.isFinite(seconds) || seconds > 15) throw e;
+      await wait(Math.max(1, seconds) * 1000, null, {signal});
+    }
+  }
+}
+
+// The campus service accepts previous_response_id but has no GET endpoint.
+// This cache holds only explicitly stored responses. Never write prompts to disk.
+export class ResponseCache {
+  #items = new Map();
+  #bytes = 0;
+
+  #drop(id) {
+    this.#bytes -= this.#items.get(id)?.bytes ?? 0;
+    this.#items.delete(id);
+  }
+
+  remember(scope, response, controller) {
+    if (!response?.id) return;
+    const id = scope + ':' + response.id;
+    this.#drop(id);
+    const bytes = Buffer.byteLength(JSON.stringify(response));
+    if (bytes > 8 * 1024 * 1024) return;
+    while (this.#items.size >= 128 || this.#bytes + bytes > 32 * 1024 * 1024) {
+      this.#drop(this.#items.keys().next().value);
+    }
+    const item = {response, controller, bytes, expires:Date.now()+3600000};
+    this.#items.set(id,item);
+    this.#bytes += bytes;
+    setTimeout(() => {
+      if (this.#items.get(id)?.expires <= Date.now()) this.#drop(id);
+    },3600001).unref();
+  }
+
+  access(scope, responseId, action) {
+    const id = scope + ':' + responseId;
+    const item = this.#items.get(id);
+    if (!item || item.expires <= Date.now()) throw new HttpError(404,'本机没有该响应记录');
+    if (action === 'DELETE') {
+      this.#drop(id);
+      return {id:responseId, object:'response.deleted', deleted:true};
+    }
+    if (action === 'cancel') {
+      if (!item.controller) throw new HttpError(409,'该响应不在生成中');
+      item.controller.abort();
+      item.controller = undefined;
+      item.response.status = 'cancelled';
+    }
+    return item.response;
+  }
+}

@@ -15,8 +15,11 @@
     "test": "node --test"
   },
   "dependencies": {
+    "ajv": "^8.20.0",
     "jpeg-js": "0.4.4",
+    "js-tiktoken": "^1.0.21",
     "parse5": "8.1.1",
+    "pdfjs-dist": "^4.10.38",
     "pngjs": "7.0.0",
     "tough-cookie": "6.1.0"
   }

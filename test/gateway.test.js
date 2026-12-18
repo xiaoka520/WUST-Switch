@@ -463,3 +463,84 @@ test('限流分类与 Retry-After 透传，不回显上游私密文本', async t
   assert.match(body, /每分钟 Token/);
   assert.doesNotMatch(body, /private-data/);
 });
+
+test('Responses 原生 JSON、工具事件和 Embeddings 编码、模型隔离', async t => {
+  const browser = browserFixture();
+  const request = browser.request;
+  const vector = 'Doubao-embedding';
+  const vectorKey = {...fixtureKey, Name: 'WS-vector', ID: 'k2', ModelIDs: ['v2']};
+  let keyQueries = 0;
+  browser.request = async (path, body, options) => {
+    if (path.includes('Action=ListModelByPublic')) {
+      assert.ok(body.Filter.Types.includes('embeddings'));
+      const result = await request(path, body, options);
+      result.Result.Items.push({Name: vector, Type: 'embeddings', ID: 'v2'});
+      result.Result.Total++;
+      return result;
+    }
+    if (path.includes('Action=ListModelKeys')) {
+      keyQueries++;
+      return {Result: {Items: [fixtureKey, vectorKey], Total: 2}};
+    }
+    if (path.includes('Action=GetModelKey') && body.ID === 'k2') {
+      return {Result: {Item: {...vectorKey, APIKey: 'vector-only'}}};
+    }
+    if (path.endsWith('/embeddings')) {
+      assert.equal(options.modelKey, 'vector-only');
+      assert.equal(body.model, 'v2');
+      assert.equal(body.encoding_format, 'float');
+      return {object: 'list', model: 'v2', data: body.input.map((_, index) => ({
+        object: 'embedding', index, embedding: [0.5, -1, index]
+      })), usage: {total_tokens: 4}};
+    }
+    if (path.endsWith('/responses')) {
+      assert.equal(options.modelKey, 'fixture-secret');
+      assert.equal(body.model, 'native-model-id');
+      assert.equal(body.store, false);
+      if (!body.stream) {
+        assert.equal(body.input[0].call_id, 'call_a');
+        return {object: 'response', id: 'resp_1', output: [], status: 'completed'};
+      }
+      return (async function* () {
+        yield 'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.';
+        yield 'delta","delta":"abc","item_id":"item_1"}\n\n';
+        if (body.input === 'truncate') return;
+        yield 'data: {"type":"response.completed","response":{"model":"native-model-id","id":"resp_2"}}\n\n';
+      })();
+    }
+    return request(path, body, options);
+  };
+  const api = gateway({agent: new HiAgent(browser), key});
+  t.after(() => { api.closeAllConnections(); api.close(); });
+  api.listen(0, '127.0.0.1');
+  await once(api, 'listening');
+  const send = (path, body) => fetch('http://127.0.0.1:' + api.address().port + path, {
+    method: body ? 'POST' : 'GET', headers: {Authorization: 'Bearer ' + key, 'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  });
+  const catalog = await (await send('/v1/models')).json();
+  assert.equal(catalog.data.find(m => m.id === vector).type, 'embeddings');
+  assert.equal((await (await send('/anthropic/v1/models')).json()).data.length, 1);
+  assert.equal((await (await send('/v1beta/models')).json()).models.length, 1);
+  assert.equal((await send('/v1/embeddings', {model, input: 'bad'})).status, 400);
+  assert.equal((await send('/v1/responses', {model: vector, input: 'bad'})).status, 400);
+  assert.equal((await send('/v1/chat/completions', {model: vector, messages: [{role: 'user', content: 'bad'}]})).status, 400);
+  assert.equal(keyQueries, 0);
+  const body = {model: vector, input: ['hello', '武汉']};
+  const floats = await (await send('/v1/embeddings', body)).json();
+  assert.deepEqual(floats.data[1].embedding, [0.5, -1, 1]);
+  const encoded = await (await send('/openai/v1/embeddings', {...body, encoding_format: 'base64'})).json();
+  assert.equal(encoded.data[1].embedding, 'AAAAPwAAgL8AAIA/');
+  const reply = await (await send('/v1/responses', {model, input: [
+    {type: 'function_call_output', call_id: 'call_a', output: 'ok'}]})).json();
+  assert.equal(reply.id, 'resp_1');
+  assert.equal(reply.model, model);
+  const stream = await (await send('/openai/v1/responses', {model, stream: true, input: 'call'})).text();
+  assert.match(stream, /event: response.function_call_arguments.delta/);
+  assert.match(stream, /"item_id":"item_1"/);
+  assert.match(stream, /event: response.completed/);
+  assert.ok(stream.includes(model));
+  const truncated = await (await send('/v1/responses', {model, stream: true, input: 'truncate'})).text();
+  assert.match(truncated, /流提前结束/);
+  assert.doesNotMatch(truncated, /response.completed/);
+});

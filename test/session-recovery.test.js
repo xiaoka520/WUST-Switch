@@ -353,7 +353,7 @@ test('模型密钥只发往推理地址，307 续期后重试，密钥被拒绝�
   schoolMock(t);
   assert.equal(await session.renew(), true);
   const workspace = await session.workspace();
-  const path = '/api/aigw/v1/chat/completions';
+  let path = '/api/aigw/v1/chat/completions';
   const opts = {workspace, modelKey: 'fixture-only', retryOnRenewal: true};
   await assert.rejects(session.request('/api/aigw', {}, opts), {status: 400});
   await assert.rejects(session.request(path, {}, {...opts, workspace: 'other'}), {status: 409});
@@ -375,4 +375,8 @@ test('模型密钥只发往推理地址，307 续期后重试，密钥被拒绝�
   await assert.rejects(session.request(path, {}, opts), /拒绝模型密钥/);
   assert.equal(session.renew.mock.callCount(), 1);
   assert.equal(session.status, 'ready');
+  for (path of ['/api/aigw/v1/responses', '/api/aigw/v1/embeddings']) {
+    await assert.rejects(session.request(path, {}, opts), /拒绝模型密钥/);
+    await assert.rejects(session.request(path + '/other', {}, opts), {status: 400});
+  }
 });

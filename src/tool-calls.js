@@ -1,28 +1,5 @@
-import { isDeepStrictEqual } from 'node:util';
+import { isolated } from './content.js';
 import { HttpError } from './protocol.js';
-
-// Check common constraints without evaluating client-supplied regexes or resolving remote refs.
-function matches(value, schema, depth = 0) {
-  if (depth > 64 || schema === false) return false;
-  if (!schema || typeof schema !== 'object') return true;
-  if (schema.nullable && value === null) return true;
-  const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
-  const types = Array.isArray(schema.type) ? schema.type : [schema.type];
-  if (schema.type && !types.some(t => typeof t === 'string' &&
-      (t.toLowerCase() === type || (t.toLowerCase() === 'integer' && Number.isInteger(value))))) return false;
-  if (Array.isArray(schema.enum) && !schema.enum.some(option => isDeepStrictEqual(option, value))) return false;
-  if (type === 'array' && !Array.isArray(schema.items) && schema.items !== undefined) {
-    return value.every(item => matches(item, schema.items, depth + 1));
-  }
-  if (type === 'object') {
-    if (Array.isArray(schema.required) && schema.required.some(k => typeof k === 'string' && !Object.hasOwn(value, k))) return false;
-    const props = schema.properties ?? {};
-    return Object.entries(value).every(([key, item]) => Object.hasOwn(props, key)
-      ? matches(item, props[key], depth + 1)
-      : schema.additionalProperties !== false || Boolean(schema.patternProperties));
-  }
-  return true;
-}
 
 // Only structured upstream deltas can become executable calls. Text stays text.
 export async function* nativeEvents(events, input) {
@@ -68,7 +45,8 @@ export async function* nativeEvents(events, input) {
       let args;
       try { args = JSON.parse(fn.arguments); } catch { invalid(); }
       if (!args || typeof args !== 'object' || Array.isArray(args)) invalid();
-      if (!matches(args, input.tools.get(fn.name).parameters)) {
+      const schema = input.tools.get(fn.name).parameters;
+      if (schema && !await isolated({wsJob: 'validate', schema, args})) {
         throw new HttpError(502, 'HiAgent 返回的工具参数与声明不符（' + fn.name + '）');
       }
     }

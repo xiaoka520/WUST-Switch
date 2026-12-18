@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createHash, randomBytes, randomInt } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import { SchoolSession, readPrivate, savePrivate } from './session.js';
 import { DemoAgent, HiAgent } from './hiagent.js';
+import { credentials, runtime } from './runtime.js';
 import { gateway } from './server.js';
 import { HttpError } from './protocol.js';
 
@@ -25,6 +26,11 @@ const help = `WUSTSwitch
   login [--passkey | --password] 学校登录，可选择通行密钥或账密
   passkey                       登录后登记学校通行密钥
   refresh                       向 HiAgent 刷新模型列表
+  usage                         查看模型用量和请求状态
+  check-model --model ID        发起一次实际调用检查模型，会消耗用量
+  keys                          查看附加密钥
+  key-add 名称                  生成附加密钥（仅显示一次）
+  key-revoke ID                 撤销附加密钥
   models                        列出模型及登记 token 限制
   chat --model ID [--no-stream] 文本   通过 OpenAI 格式试用网关，默认流式输出
 
@@ -196,25 +202,9 @@ async function main() {
     const label = values.demo ? null : persistent('passkey-label', passkeyName, directory);
     const session = values.demo ? null : new SchoolSession(directory, label);
     const agent = session ? new HiAgent(session) : new DemoAgent();
-    const file = join(directory, 'gateway-key.json');
-    // Concurrent requests share the initial read and a single key issuance.
-    let listedKey = readPrivate(file).then(saved => saved?.key);
-    const keys = {
-      async digest() {
-        const value = await listedKey;
-        return value && createHash('sha256').update(value).digest();
-      },
-      issue() {
-        listedKey = listedKey.then(async existing => {
-          if (existing) return existing;
-          const key = 'ws_' + randomBytes(32).toString('base64url');
-          await savePrivate(file, {key});
-          return key;
-        });
-        return listedKey;
-      }
-    };
-    const options = {agent, schoolSession: session, keys, adminToken, label, apiOrigin, apiPublicPort};
+    const keys = credentials(directory);
+    const usage = await runtime(directory);
+    const options = {agent, usage, schoolSession: session, keys, adminToken, label, apiOrigin, apiPublicPort};
     const api = gateway({...options, listener: 'api'});
     const webAccess = () => ({host: webPublishHost ?? webHost, source: webPublishHost !== undefined ? 'compose'
       : webHostOverride !== undefined ? 'environment' : 'panel'});
@@ -298,6 +288,28 @@ async function main() {
     return response;
   };
   if (command === 'status') console.log(JSON.stringify(await (await request('/admin/status')).json(), null, 2));
+  else if (command === 'check-model') {
+    const model = values.model;
+    if (!model) throw new Error('请指定 --model ID');
+    const info = await requestJSON(request, '/v1/models/' + encodeURIComponent(model));
+    const start = Date.now();
+    const routes = {
+      embeddings: ['/v1/embeddings',{input:'ok'}],
+      vision: ['/v1/images/generations',{prompt:'A blue cup',n:1,size:'2K'}],
+      reranking: ['/v1/rerank',{query:'blue',documents:['blue','red'],top_n:1}]
+    };
+    const [path,body] = routes[info.type] ?? ['/v1/chat/completions',{messages:[{role:'user',content:'Reply OK'}],max_tokens:64,stream:false}];
+    const result = await requestJSON(request,path,{model,...body});
+    if (!(result.choices ?? result.data ?? result.results)?.length) throw new Error('上游未返回有效结果');
+    console.log(model, '请求成功', Date.now() - start, 'ms');
+  }
+  else if (command === 'usage') console.table((await requestJSON(request, '/admin/usage')).models);
+  else if (command === 'keys') console.table(await requestJSON(request, '/admin/keys'));
+  else if (command === 'key-add') console.log((await requestJSON(request,'/admin/keys',{name:rest.join(' ')})).key);
+  else if (command === 'key-revoke') {
+    if (!rest[0]) throw new Error('请指定附加密钥 ID');
+    await requestJSON(request,'/admin/keys',{revoke:rest[0]});
+  }
   else if (command === 'cleanup-history') {
     const {matched, deleted, failed} = await requestJSON(request, '/admin/cleanup-history', {apply: Boolean(values.apply)});
     console.log(values.apply ? '找到 ' + matched + ' 条旧会话，已删除 ' + deleted + ' 条，失败 ' + failed + ' 条。'
@@ -335,7 +347,7 @@ async function main() {
   } else if (['models', 'refresh'].includes(command)) {
     const response = command === 'refresh' ? await request('/admin/refresh', {}) : await request('/admin/models');
     const {models} = await response.json();
-    console.table(models.map(({id, name, context, output}) => ({id, name, context, output})));
+    console.table(models.map(({id, name, type, context, output}) => ({id, name, type, context, output})));
   } else if (command === 'chat') {
     if (!values.model || !rest.length) throw new Error('用法：chat --model ID [--no-stream] 文本');
     if (values.stream && values['no-stream']) throw new Error('请选择一种输出方式');

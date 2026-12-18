@@ -87,3 +87,8 @@ code { font-family: ui-monospace, "SF Mono", monospace; font-size: 13px; }
 #slider-picture { background: #111721; }
 #slider-track { background: #111721; border: 1px solid #374354; }
 #slider-thumb { width: 14.286%; padding-inline: 0; touch-action: none; user-select: none; cursor: grab; }
+
+#usage td:not(:first-child), #usage th { white-space: nowrap; font-variant-numeric: tabular-nums; }
+#usage td:first-child { min-width: 8em; overflow-wrap: anywhere; }
+#extra-keys .form-row, #key-list .label-row { margin-top: 10px; }
+#key-list .label-row { justify-content: space-between; overflow-wrap: anywhere; }

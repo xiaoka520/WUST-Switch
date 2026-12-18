@@ -1,8 +1,19 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { HttpError } from './protocol.js';
+import { retryLimited } from './runtime.js';
 import { nativeEvents } from './tool-calls.js';
 
 const abort = signal => signal?.throwIfAborted();
+const supportedTypes = ['text-generation','embeddings','reranking','vision'];
+const nativeTypes = new Map([['responses','text-generation'],['embeddings','embeddings'],['rerank','reranking'],['images/generations','vision']]);
+function aliases() {
+  const entries = JSON.parse(process.env.WS_MODEL_ALIASES || '{}');
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries) ||
+    Object.entries(entries).some(([key,value]) => !/^[a-z0-9_.-]+$/i.test(key) || typeof value !== 'string')) {
+    throw new Error('WS_MODEL_ALIASES 必须是别名到模型 ID 的 JSON 对象');
+  }
+  return Object.entries(entries);
+}
 const legacyConversationName = 'WUSTSwitch';
 
 export async function* sse(chunks) {
@@ -34,6 +45,28 @@ export async function* sse(chunks) {
 function parse(value) {
   try { return JSON.parse(value); }
   catch { throw new HttpError(502, 'HiAgent 返回的数据格式无法识别'); }
+}
+
+// Preserve native event order and item IDs, including function argument deltas.
+async function* responseFrames(stream, model) {
+  for await (const {event, data} of sse(stream)) {
+    if (data === '[DONE]') break;
+    const frame = parse(data);
+    const name = frame?.type ?? event;
+    if (typeof name !== 'string' || !/^response[.][a-zA-Z0-9_.-]+$/.test(name) || frame.error) {
+      throw new HttpError(502, 'HiAgent Responses 事件异常');
+    }
+    if (frame.response) {
+      frame.response.model = model;
+      delete frame.response.HttpHeader;
+    }
+    if (name === 'response.failed' && frame.response?.error) {
+      frame.response.error = {code: 'server_error', message: 'HiAgent 推理失败'};
+    }
+    yield {name, data: frame};
+    if (['response.completed', 'response.failed', 'response.incomplete', 'response.cancelled'].includes(name)) return;
+  }
+  throw new HttpError(502, 'HiAgent Responses 流提前结束');
 }
 
 function usageOf(value) {
@@ -116,14 +149,14 @@ export class HiAgent {
     for (let page = 1; page <= 100; page++) {
       const result = await this.#rpc('ListModelByPublic', {
         ListOpt: {PageNumber: page, PageSize: size, Sort: [{SortField: 'updated_at', SortOrder: 'desc'}]},
-        Filter: {Types: ['text-generation'], IsPublished: true}
+        Filter: {Types: supportedTypes, IsPublished: true}
       }, signal);
       if (result.Items !== null && !Array.isArray(result.Items)) throw new HttpError(502, 'HiAgent 模型列表格式异常');
       items.push(...(result.Items ?? []));
       if (items.length >= result.Total || (result.Items?.length ?? 0) < size) break;
       if (page === 100) throw new HttpError(502, 'HiAgent 模型列表超过分页上限');
     }
-    const models = items.filter(item => item.Type === 'text-generation' && item.ID && item.Name);
+    const models = items.filter(item => supportedTypes.includes(item.Type) && item.ID && item.Name);
     const names = new Map();
     for (const model of models) names.set(model.Name, (names.get(model.Name) ?? 0) + 1);
     this.catalog = models.map(item => {
@@ -140,6 +173,8 @@ export class HiAgent {
       return {
         id: names.get(item.Name) === 1 && /^[\w.-]+$/.test(item.Name) ? item.Name : item.ID,
         name: item.Name,
+        type: item.Type,
+        dimensions: item.Property?.Embedding?.HiddenSize?.Default,
         serviceId: item.ID,
         owner: item.Provider,
         created: Math.max(0, Math.floor(Date.parse(item.CreateTime) / 1000) || 0),
@@ -153,6 +188,12 @@ export class HiAgent {
         reasoningEnabledByDefault: ['enabled', 'disabled'].includes(defaultSwitch) ? defaultSwitch === 'enabled' : undefined
       };
     });
+    for (const [name,id] of aliases()) {
+      const target = this.catalog.find(m => m.id === id || m.serviceId === id);
+      if (target && !this.catalog.some(m => m.id === name || m.serviceId === name)) {
+        this.catalog.push({...target, id:name, name, aliasOf:target.id});
+      }
+    }
     this.#catalogJar = sessionJar;
     this.checkedAt = Date.now();
     return this.catalog;
@@ -191,16 +232,13 @@ export class HiAgent {
     return Item.APIKey;
   }
 
-  async *generate(input, signal) {
+  async #target(id, type, maxTokens, signal) {
     const workspace = await this.session.workspace();
     const models = await this.models({signal});
-    const model = models.find(m => m.id === input.model || m.serviceId === input.model);
-    if (!model) throw new HttpError(404, '此模型不在 HiAgent 文本模型列表中');
-    if (model.output && input.maxTokens > model.output) throw new HttpError(400, '请求的最大输出超过模型登记上限');
-    const last = input.history.at(-1);
-    if (!['user', 'tool'].includes(last?.role) || (last.role === 'user' && typeof last.content === 'string' && !last.content.trim())) {
-      throw new HttpError(400, '最后一条消息必须是用户消息或工具结果');
-    }
+    const model = models.find(m => m.id === id || m.serviceId === id);
+    if (!model) throw new HttpError(404, '此模型不在 HiAgent 模型列表中');
+    if (model.type !== type) throw new HttpError(400, '模型与接口不匹配，请选择 ' + type + ' 模型');
+    if (model.output && maxTokens > model.output) throw new HttpError(400, '请求的最大输出超过模型登记上限');
     abort(signal);
     const slot = JSON.stringify([workspace, model.serviceId]);
     if (!this.#pendingKeys.has(slot)) {
@@ -208,6 +246,79 @@ export class HiAgent {
     }
     const modelKey = await this.#pendingKeys.get(slot);
     abort(signal);
+    return {model, options: {signal, retryOnRenewal: true, workspace, modelKey}};
+  }
+
+  #infer(endpoint, payload, options) {
+    return retryLimited(() => this.session.request('/api/aigw/v1/' + endpoint, payload, options), options.signal);
+  }
+
+  async native(endpoint, body, signal) {
+    if (!nativeTypes.has(endpoint)) throw new HttpError(404, '未知推理接口');
+    const vector = endpoint === 'embeddings';
+    if (typeof body?.model !== 'string' || !body.model.trim()) throw new HttpError(400, '必须指定模型');
+    if (body.stream !== undefined && typeof body.stream !== 'boolean') throw new HttpError(400, 'stream 必须是布尔值');
+    if (endpoint !== 'responses' && body.stream) throw new HttpError(400, '此接口不支持流式输出');
+    if (endpoint === 'rerank' || endpoint === 'images/generations') {
+      const rank = endpoint === 'rerank';
+      if (rank ? typeof body.query !== 'string' || !Array.isArray(body.documents) || !body.documents.length :
+          typeof body.prompt !== 'string' || !body.prompt.trim()) throw new HttpError(400, rank ? '请提供 query 与 documents' : '请提供 prompt');
+      const {model, options} = await this.#target(body.model, nativeTypes.get(endpoint), undefined, signal);
+      const payload = {...body, model:model.serviceId};
+      delete payload.stream;
+      const result = await this.#infer(endpoint, payload, options);
+      if (!Array.isArray(rank ? result?.results : result?.data)) throw new HttpError(502, 'HiAgent 未返回结果');
+      return {model:body.model, id:result.id, created:result.created, usage:result.usage,
+        ...(rank ? {results:result.results} : {data:result.data})};
+    }
+    const contextual = !vector && body.input == null && (body.previous_response_id || body.prompt);
+    if (!contextual && typeof body.input !== 'string' && !Array.isArray(body.input)) {
+      throw new HttpError(400, '请提供 input 字符串或数组');
+    }
+    if (vector && !['float', 'base64'].includes(body.encoding_format ?? 'float')) {
+      throw new HttpError(400, 'encoding_format 必须为 float 或 base64');
+    }
+    if (vector && !body.input.length) throw new HttpError(400, '向量输入不能为空');
+    const {model, options} = await this.#target(body.model, vector ? 'embeddings' : 'text-generation',
+      vector ? undefined : body.max_output_tokens, signal);
+    const payload = {...body, model: model.serviceId};
+    if (vector) {
+      delete payload.stream;
+      // Doubao-embedding returns HTTP 500 for base64. Convert float32 locally.
+      payload.encoding_format = 'float';
+    } else payload.store ??= false;
+    const result = await this.#infer(endpoint, payload, {...options, stream: !!body.stream});
+    if (body.stream) {
+      if (!result?.[Symbol.asyncIterator]) throw new HttpError(502, 'HiAgent 未返回 Responses 事件流');
+      return responseFrames(result, body.model);
+    }
+    if (result?.error || (vector ? !Array.isArray(result?.data) : result?.object !== 'response')) {
+      throw new HttpError(502, 'HiAgent 返回的推理结果格式异常');
+    }
+    if (vector) {
+      if (!result.data.length) throw new HttpError(502, 'HiAgent 未返回向量');
+      for (const item of result.data) {
+        const values = item?.embedding;
+        if (!Array.isArray(values) || !values.length || !values.every(Number.isFinite)) {
+          throw new HttpError(502, 'HiAgent 向量格式无效');
+        }
+        if (body.encoding_format === 'base64') {
+          const bytes = Buffer.alloc(values.length * 4);
+          values.forEach((v, i) => bytes.writeFloatLE(v, i * 4));
+          item.embedding = bytes.toString('base64');
+        }
+      }
+    }
+    delete result.HttpHeader;
+    return {...result, model: body.model};
+  }
+
+  async #chat(input, signal) {
+    const last = input.history.at(-1);
+    if (!['user', 'tool'].includes(last?.role) || (last.role === 'user' && typeof last.content === 'string' && !last.content.trim())) {
+      throw new HttpError(400, '最后一条消息必须是用户消息或工具结果');
+    }
+    const {model, options} = await this.#target(input.model, 'text-generation', input.maxTokens, signal);
     const payload = {...input.options, model: model.serviceId, messages: input.history, stream: true,
       max_tokens: input.maxTokens, temperature: input.temperature, top_p: input.topP,
       reasoning_effort: input.reasoningEffort ?? input.options?.reasoning_effort};
@@ -216,9 +327,37 @@ export class HiAgent {
       if (input.toolChoice !== 'auto') payload.tool_choice = input.toolChoice;
       if (input.parallelTools === false) payload.parallel_tool_calls = false;
     }
-    if (input.includeUsage || !input.stream || input.format !== 'openai') payload.stream_options = {include_usage: true};
-    const stream = await this.session.request('/api/aigw/v1/chat/completions', payload,
-      {signal, stream: true, retryOnRenewal: true, workspace, modelKey});
+    return {payload,options};
+  }
+
+  async candidates(input, signal) {
+    if (input.tools?.size) throw new HttpError(400, '多候选或概率输出暂不与工具调用混用');
+    const {payload,options} = await this.#chat(input, signal);
+    payload.stream = input.stream;
+    if (input.stop) payload.stop = input.stop;
+    if (input.stream) payload.stream_options = {include_usage:true};
+    const reply = await this.#infer('chat/completions', payload, {...options, stream:input.stream});
+    if (!input.stream) {
+      if (!Array.isArray(reply?.choices)) throw new HttpError(502, '上游未返回候选结果');
+      delete reply.HttpHeader;
+      return {...reply,model:input.model};
+    }
+    return (async function* () {
+      for await (const {data} of sse(reply)) {
+        if (data === '[DONE]') { yield {data}; return; }
+        const chunk = parse(data);
+        if (!Array.isArray(chunk.choices) && !chunk.usage) throw new HttpError(502, '无效的候选事件');
+        delete chunk.HttpHeader;
+        yield {data:{...chunk,model:input.model}};
+      }
+      throw new HttpError(502, '候选输出提前中断');
+    })();
+  }
+
+  async *generate(input, signal) {
+    const {payload,options} = await this.#chat(input, signal);
+    payload.stream_options = {include_usage: true};
+    const stream = await this.#infer('chat/completions', payload, {...options, stream:true});
     if (!stream?.[Symbol.asyncIterator]) throw new HttpError(502, 'HiAgent 未返回推理流');
     yield* nativeEvents(this.#events(stream, signal), input);
   }
