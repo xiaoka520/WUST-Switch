@@ -266,6 +266,7 @@ export class HiAgent {
       const {model, options} = await this.#target(body.model, nativeTypes.get(endpoint), undefined, signal);
       const payload = {...body, model:model.serviceId};
       delete payload.stream;
+      if (!rank) payload.watermark ??= false;
       const result = await this.#infer(endpoint, payload, options);
       if (!Array.isArray(rank ? result?.results : result?.data)) throw new HttpError(502, 'HiAgent 未返回结果');
       return {model:body.model, id:result.id, created:result.created, usage:result.usage,

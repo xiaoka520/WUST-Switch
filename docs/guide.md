@@ -151,7 +151,7 @@ curl http://127.0.0.1:8765/v1/embeddings -H "Authorization: Bearer $WS_API_KEY" 
 
 ### 重排与图像生成
 
-使用相同的 API 密钥。通过 `GET /v1/models/{id}` 查询单个模型。重排模型的 `type` 为 `reranking`，图像模型为 `vision`。
+使用相同的 API 密钥。通过 `GET /v1/models/{id}` 查询单个模型。重排模型的 `type` 为 `reranking`，图像模型为 `vision`。生图请求默认发送 `watermark: false` 关闭可见水印。需要显示水印时请传 `"watermark": true`。
 
 ```sh
 curl http://127.0.0.1:8765/v1/rerank -H "Authorization: Bearer $WS_API_KEY" \
