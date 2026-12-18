@@ -4,6 +4,8 @@
 
 **开始前，请确认你能登录学校的 [HiAgent 平台](https://hiagent.wust.edu.cn/)。** 无需申请 AK/SK，也不用手动创建模型密钥。
 
+**仅限非商业用途。** 本项目采用 [PolyForm Noncommercial 1.0.0](LICENSE)。未经另行授权，禁止将本项目用于收费 API、付费托管等商业服务。具体许可范围以协议原文为准。
+
 ## 1. 启动服务
 
 以下步骤适用于在自己电脑上运行。部署在飞牛、NAS 或其他服务器上，请先看[局域网访问设置](docs/guide.md#局域网访问)。
@@ -84,4 +86,4 @@ node src/cli.js admin-token
 
 ## 更多说明
 
-[命令行与高级设置](docs/guide.md) · [API 接口文档](docs/guide.md#api) · [模型接入实测](docs/hiagent-tools.md) · [AGPL-3.0 许可证](LICENSE)
+[命令行与高级设置](docs/guide.md) · [API 接口文档](docs/guide.md#api) · [模型接入实测](docs/hiagent-tools.md) · [非商业许可证](LICENSE)
