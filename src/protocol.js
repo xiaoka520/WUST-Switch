@@ -50,29 +50,55 @@ function remoteMedia(url) {
   return Boolean(remote && !remote.username && !remote.password);
 }
 
+const audioFormats = new Map([
+  ['audio/mpeg', 'mp3'], ['audio/mp3', 'mp3'], ['audio/wav', 'wav'], ['audio/x-wav', 'wav']
+]);
+
+function audioPart(input) {
+  const {data, format} = input ?? {};
+  requireInput(['wav', 'mp3'].includes(format) && typeof data === 'string' && /^[a-z0-9+/]+=*$/i.test(data), '需要 Base64 WAV 或 MP3 音频');
+  return {type: 'input_audio', input_audio: {data, format}};
+}
+
+function videoPart(input) {
+  const {url, fps} = input ?? {};
+  requireInput(remoteMedia(url) || (typeof url === 'string' && /^data:video[/](mp4|webm);base64,[a-z0-9+/]+=*$/i.test(url)), '视频地址无效');
+  requireInput(fps === undefined || (Number.isFinite(fps) && fps > 0), '视频帧率无效');
+  return {type: 'video_url', video_url: {url, fps}};
+}
+
 function userContent(value, format) {
   if (!Array.isArray(value)) return textContent(value, format);
   const parts = value.map(part => {
-    if (format === 'openai' && part?.type === 'input_audio') {
-      const {data, format: codec} = part.input_audio ?? {};
-      requireInput(['wav', 'mp3'].includes(codec) && typeof data === 'string' && /^[a-z0-9+/]+=*$/i.test(data), '需要 Base64 WAV 或 MP3 音频');
-      return {type: 'input_audio', input_audio: {data, format: codec}};
-    }
-    if (format === 'openai' && part?.type === 'video_url') {
-      const {url, fps} = part.video_url ?? {};
-      requireInput(remoteMedia(url) || (typeof url === 'string' && /^data:video[/](mp4|webm);base64,[a-z0-9+/]+=*$/i.test(url)), '视频地址无效');
-      requireInput(fps === undefined || (Number.isFinite(fps) && fps > 0), '视频帧率无效');
-      return {type: 'video_url', video_url: {url, fps}};
-    }
-    const image = format === 'gemini' ? part?.inlineData ?? part?.inline_data :
+    const media = format === 'gemini' ? part?.inlineData ?? part?.inline_data :
       format === 'anthropic' && part?.type === 'image' ? part.source : null;
-    if (format === 'anthropic' && image?.type === 'url') {
-      part = {type: 'image_url', image_url: {url: image.url}};
-    } else if (image) {
-      const mime = image.mimeType ?? image.mime_type ?? image.media_type;
-      requireInput(format !== 'anthropic' || image.type === 'base64', '仅支持 base64 图片');
-      requireInput(typeof image.data === 'string', '图片数据无效');
-      part = {type: 'image_url', image_url: {url: 'data:' + mime + ';base64,' + image.data}};
+    const mime = media?.mimeType ?? media?.mime_type ?? media?.media_type;
+    requireInput(mime == null || typeof mime === 'string', '媒体类型无效');
+    const file = format === 'gemini' ? part?.fileData ?? part?.file_data : null;
+    const fileMime = file?.mimeType ?? file?.mime_type;
+    const uri = file?.fileUri ?? file?.file_uri;
+    if (file) {
+      requireInput(typeof fileMime === 'string', '请提供 fileData 的媒体类型');
+      requireInput(remoteMedia(uri), 'fileData 需要 HTTP(S) 地址');
+      if (fileMime.startsWith('video/')) return videoPart({url: uri});
+      requireInput(fileMime.startsWith('image/'), 'fileData 仅支持图片和视频');
+      return {type: 'image_url', image_url: {url: uri}};
+    }
+    if (format === 'gemini' && mime?.startsWith('audio/')) {
+      return audioPart({data: media.data, format: audioFormats.get(mime)});
+    }
+    if (format === 'gemini' && mime?.startsWith('video/')) {
+      requireInput(typeof media.data === 'string', '视频数据无效');
+      return videoPart({url: 'data:' + mime + ';base64,' + media.data});
+    }
+    if (format === 'openai' && part?.type === 'input_audio') return audioPart(part.input_audio);
+    if (format === 'openai' && part?.type === 'video_url') return videoPart(part.video_url);
+    if (format === 'anthropic' && media?.type === 'url') {
+      part = {type: 'image_url', image_url: {url: media.url}};
+    } else if (media) {
+      requireInput(format !== 'anthropic' || media.type === 'base64', '仅支持 base64 图片');
+      requireInput(typeof media.data === 'string', '图片数据无效');
+      part = {type: 'image_url', image_url: {url: 'data:' + mime + ';base64,' + media.data}};
     } else if (format !== 'openai' || part?.type !== 'image_url') {
       return {type: 'text', text: textContent([part], format)};
     }

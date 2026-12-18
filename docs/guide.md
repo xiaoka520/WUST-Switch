@@ -179,9 +179,17 @@ WS 将系统提示、多轮对话、工具定义、调用 ID 和工具结果按�
 | --- | --- |
 | 思考控制 | OpenAI 使用 `reasoning_effort` 或 `thinking.type`。WS 会转发请求的等级，即使学校目录没有列出它。Anthropic 可使用 `thinking.type` 和 `output_config.effort`。Gemini 使用 `thinkingConfig.thinkingLevel`，或设置 `thinkingBudget` 为 0 关闭、-1 自动。正数预算会按 `thinking.budget_tokens` 转发。学校接收该字段不代表会严格执行预算。Anthropic 开启思考后可收到 thinking 内容块，WS 不生成厂商签名。 |
 | 结构化输出 | OpenAI 使用 `response_format` 的 `json_object` 或 `json_schema`。Anthropic 使用 `output_config.format`。Gemini 使用 `responseMimeType: "application/json"`，可附带 `responseJsonSchema`。 |
-| 远程图片 | OpenAI 的 `image_url.url` 和 Anthropic 的 URL 图片源可填写 HTTP(S) 地址。WS 把地址发给学校，不会自行下载。 |
-| 音视频输入 | OpenAI 入口实验性转发 `input_audio`（Base64 WAV、MP3）和 `video_url`（HTTP(S) 地址或 MP4、WebM 数据 URL）。学校端支持情况待验证。 |
+| 远程图片 | OpenAI 的 `image_url.url`、Anthropic 的 URL 图片源和 Gemini 的 `fileData.fileUri` 可填写 HTTP(S) 地址。WS 把地址发给学校，不会自行下载。 |
+| 音视频输入 | OpenAI 使用 `input_audio`（Base64 WAV、MP3）和 `video_url`（HTTP(S) 地址或 MP4、WebM 数据 URL）。Gemini 使用 `inlineData` 传音视频，远程视频可用 `fileData`。 |
 | 用量 | OpenAI 流式请求设置 `stream_options.include_usage=true`。WS 保留学校返回的缓存、推理等用量明细。缺少明细时无法判断实际命中率。 |
+
+**选模型时可参考 2026-12-18 的实测。** 豆包 Seed 2.1 Lite 正确转写了短 WAV 和 MP3 语音，并识别了两段顺序相反的 MP4 色块视频。Seed 2.1 Pro 能识别视频，但相同短语音返回 400。DeepSeek V4.1 Flash 在 Harness 里读图和读取文本成功，视频请求虽然返回 200，却未稳定识别颜色顺序。学校登记的输入类型不保证特定格式或任务的效果。
+
+Gemini 请求中的每个媒体片段可按以下格式填写，`data` 只放 Base64 内容，不加 data URL 前缀。
+
+```json
+{"inlineData":{"mimeType":"audio/mpeg","data":"..."}}
+```
 
 OpenAI 普通流式工具请求按分片返回参数。请等到收到 `finish_reason: "tool_calls"` 后再执行。请求包含严格模式工具或停止序列时，WS 会先收齐参数。Chat Completions 转换链路用 Ajv 在独立线程校验工具参数，不解析远程引用，不校验 format。Responses 保留原生事件。工具的执行和授权仍由客户端负责。DSH 读取图片请使用专门的图片工具，普通 read 只能读文本。
 
