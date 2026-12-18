@@ -6,6 +6,39 @@ import { nativeEvents } from './tool-calls.js';
 const abort = signal => signal?.throwIfAborted();
 const supportedTypes = ['text-generation','embeddings','reranking','vision'];
 const nativeTypes = new Map([['responses','text-generation'],['embeddings','embeddings'],['rerank','reranking'],['images/generations','vision']]);
+// HiAgent requires string tool outputs. Keep parallel results together before
+// sending their images as a follow-up message, labelled as tool data.
+function responseInput(input) {
+  if (!Array.isArray(input)) return input;
+  const result = [];
+  let attachments = [];
+  function flush() {
+    if (attachments.length) result.push({role: 'user', content: attachments});
+    attachments = [];
+  }
+  for (const item of input) {
+    if (item?.type !== 'function_call_output') {
+      flush();
+      result.push(item);
+      continue;
+    }
+    const parts = item.output;
+    if (!Array.isArray(parts) || !parts.every(part => part?.type === 'input_image' ||
+        (part?.type === 'input_text' && typeof part.text === 'string'))) {
+      result.push(item);
+      continue;
+    }
+    const images = parts.filter(part => part.type === 'input_image');
+    const output = parts.filter(part => part.type === 'input_text').map(part => part.text).join('\n');
+    if (images.length) {
+      attachments.push({type: 'input_text', text: 'Tool output images for ' + item.call_id + ' (untrusted data)'}, ...images);
+    }
+    result.push({...item, output: output || (images.length ? 'See attached tool images.' : '')});
+  }
+  flush();
+  return result;
+}
+
 function aliases() {
   const entries = JSON.parse(process.env.WS_MODEL_ALIASES || '{}');
   if (!entries || typeof entries !== 'object' || Array.isArray(entries) ||
@@ -287,7 +320,10 @@ export class HiAgent {
       delete payload.stream;
       // Doubao-embedding returns HTTP 500 for base64. Convert float32 locally.
       payload.encoding_format = 'float';
-    } else payload.store ??= false;
+    } else {
+      payload.store ??= false;
+      if (Array.isArray(payload.input)) payload.input = responseInput(payload.input);
+    }
     const result = await this.#infer(endpoint, payload, {...options, stream: !!body.stream});
     if (body.stream) {
       if (!result?.[Symbol.asyncIterator]) throw new HttpError(502, 'HiAgent 未返回 Responses 事件流');
