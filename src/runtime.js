@@ -18,7 +18,7 @@ export function credentials(directory) {
     current = writing.catch(() => old);
     return writing;
   }
-  const generate = () => 'ws_' + randomBytes(32).toString('base64url');
+  const generate = () => 'ws-' + randomBytes(32).toString('hex');
   return {
     async digest() { return digest((await current).key); },
     async additional() { return ((await current).extra ?? []).map(k => Buffer.from(k.hash, 'hex')); },
@@ -44,7 +44,7 @@ export async function runtime(directory) {
   const file = join(directory, 'usage.json');
   const rows = new Map(Object.entries(await readPrivate(file) ?? {}));
   let pending = Promise.resolve();
-  const limit = Number(process.env.WS_CONCURRENCY ?? 4);
+  const limit = Number(process.env.WS_CONCURRENCY ?? 32);
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('WS_CONCURRENCY 必须为正整数');
   const queue = [];
   const recent = [];

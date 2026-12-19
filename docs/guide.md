@@ -64,7 +64,7 @@ WS 通过学校的 `/api/aigw/v1/` 原生接口推理，校外访问同时使用
 | `WS_CREDENTIAL_KEY_FILE` | 凭据主密钥文件，标准 Base64 编码的 32 字节随机密钥。省略时自动生成，需与状态数据分别保存 |
 | `WS_MAX_BODY_MIB` | 单次模型请求大小上限，默认 256 MiB，可设置为 1 至 256 的整数。管理接口仍为 8 MiB |
 | `WS_AUTO_MODEL_KEYS=0` | 关闭个人空间的按需创建功能，默认开启 |
-| `WS_CONCURRENCY` | 同时处理的推理请求数，默认 4。最多等待 32 个请求，超出返回 429 |
+| `WS_CONCURRENCY` | 同时处理的推理请求数，默认 32。最多等待 32 个请求，超出返回 429 |
 | `WS_MODEL_ALIASES` | 模型别名 JSON，例如 `{"doubao":"Doubao-Seed-2.1-pro-thinking"}`。别名与原模型使用相同的学校密钥 |
 | `WS_WORKSPACE_ID` | 自动发现失败时指定 HiAgent 工作空间 ID |
 

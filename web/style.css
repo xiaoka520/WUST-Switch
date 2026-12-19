@@ -271,6 +271,41 @@ header {
 #stats {
   grid-template-columns: repeat(4, 1fr);
 }
+#stats a {
+  display: block;
+  color: inherit;
+  font-weight: inherit;
+  transition: border-color 0.16s, box-shadow 0.16s, transform 0.16s;
+}
+#stats a > div::after {
+  content: '›';
+  margin-left: auto;
+  color: #989eb4;
+  font: 20px/1 sans-serif;
+}
+@media (hover: hover) {
+  #stats a:hover {
+    transform: translateY(-2px);
+    border-color: #c7c0f9;
+    box-shadow: 0 6px 16px #463a9712;
+  }
+  #stats a:hover > div::after {
+    color: var(--accent);
+  }
+}
+#stats a:active {
+  transform: scale(0.98);
+  background: #f8f7ff;
+  border-color: var(--accent);
+}
+@media (prefers-reduced-motion: reduce) {
+  #stats a {
+    transition: none;
+  }
+  #stats a:is(:hover, :active) {
+    transform: none;
+  }
+}
 .split {
   grid-template-columns: minmax(0, 2.1fr) minmax(264px, 1fr);
   align-items: start;
@@ -321,7 +356,7 @@ header {
 .endpoint,
 .label-row,
 .section-head,
-article > div {
+#stats a > div {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -361,7 +396,7 @@ article > div {
 .base button:hover {
   opacity: 0.85;
 }
-article > div {
+#stats a > div {
   color: #555e75;
   font-size: 13px;
 }
@@ -386,14 +421,14 @@ article > div {
   background: #fff2df;
   color: #db841b;
 }
-article strong {
+#stats strong {
   display: block;
   font-size: clamp(23px, 2.1vw, 32px);
   letter-spacing: -0.7px;
   margin: 9px 0 0;
   font-variant-numeric: tabular-nums;
 }
-article p {
+#stats p {
   margin: 1px 0 0;
   font-size: 12px;
 }
@@ -641,14 +676,14 @@ form > button {
   #stats {
     gap: 10px;
   }
-  article > div {
+  #stats a > div {
     gap: 6px;
   }
   .tile {
     width: 26px;
     height: 26px;
   }
-  article p {
+  #stats p {
     font-size: 11px;
   }
   #status {
