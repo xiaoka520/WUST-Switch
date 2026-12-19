@@ -141,7 +141,8 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
   const matchSecret = (value, digest) => typeof value === 'string' && digest && timingSafeEqual(hash(value), digest);
   return createServer(async (request, response) => {
     let format = 'openai';
-    let release, measuredModel, counts, failed;
+    const started = Date.now();
+    let release, measuredModel, counts, failed, endpoint, reason;
     async function begin() {
       if (!usage) return;
       release = await usage.enter(signal);
@@ -203,6 +204,10 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
         throw new HttpError(401, '网关 API 密钥无效');
       }
 
+      if (method === 'POST' && path === '/admin/lock' && adminHash) {
+        response.setHeader('Set-Cookie', 'ws_admin=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/admin');
+        return json(response, 200, {});
+      }
       if (method === 'GET' && path === '/admin/usage' && usage) return json(response, 200, usage.status());
       if (path === '/admin/keys' && keys?.list) {
         if (method === 'GET') return json(response, 200, await keys.list());
@@ -287,6 +292,7 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
         if (!agent.native) throw new HttpError(400, '演示模式不支持原生推理接口');
         await begin();
         const body = await readBody(request, maxBodyMiB);
+        endpoint = native[1];
         measure(body?.model);
         if (native[1] === 'responses') await documents(body);
         const owner = native[1] === 'responses' && body?.store === true ? await scope() : null;
@@ -317,6 +323,7 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
         const routeStream = match?.[2] === 'streamGenerateContent';
         await begin();
         const body = await readBody(request, maxBodyMiB);
+        endpoint = match ? match[2] : format === 'anthropic' ? 'messages' : 'chat/completions';
         measure(routeModel ?? body?.model);
         const input = normalize(format, await documents(body), routeModel, routeStream);
         if (format === 'openai' && (body.n > 1 || body.logprobs || body.top_logprobs != null)) {
@@ -374,6 +381,7 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
       if (signal.aborted || response.destroyed) return response.destroy();
       const status = error instanceof HttpError ? error.status : 502;
       failed = status;
+      if (error instanceof HttpError && error.message.includes('流提前结束')) reason = 'stream_ended';
       if (process.env.WS_API_TRACE === '1' && !(error instanceof HttpError)) {
         const frames = String(error?.stack ?? '').split('\n').slice(1).flatMap(line => line.match(/\/src\/[a-z-]+\.js:\d+:\d+/g) ?? []);
         const cause = error?.cause?.code;
@@ -384,7 +392,8 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
       formatError(response, format, status, error instanceof HttpError ? error.message : '模型网关暂不可用');
     } finally {
       release?.();
-      if (measuredModel) usage.record(measuredModel, signal.aborted ? 499 : failed ?? response.statusCode, counts);
+      if (measuredModel) usage.record(measuredModel, signal.aborted ? 499 : failed ?? response.statusCode, counts,
+        {endpoint, duration: Date.now() - started, reason: signal.aborted ? undefined : reason});
     }
   });
 }

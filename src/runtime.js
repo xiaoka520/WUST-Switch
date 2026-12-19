@@ -47,6 +47,7 @@ export async function runtime(directory) {
   const limit = Number(process.env.WS_CONCURRENCY ?? 4);
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('WS_CONCURRENCY 必须为正整数');
   const queue = [];
+  const recent = [];
   let active = 0;
   return {
     async enter(signal) {
@@ -63,8 +64,13 @@ export async function runtime(directory) {
       }
       return () => { if (queue.length) queue.shift()(); else active--; };
     },
-    status() { return {active, limit, queued: queue.length, models: Object.fromEntries(rows)}; },
-    record(model, status, usage) {
+    status() { return {active, limit, queued: queue.length, recent, models: Object.fromEntries(rows)}; },
+    record(model, status, usage, details) {
+      // Keep only bounded diagnostic metadata in memory, including rejected requests.
+      if (details) {
+        recent.unshift({at: Date.now(), model, status, ...details});
+        if (recent.length > 100) recent.pop();
+      }
       if (!model || status === 404 || status === 400 || (!rows.has(model) && rows.size >= 512)) return;
       const row = rows.get(model) ?? {requests:0, errors:0, input:0, output:0, cached:0, measured:0};
       row.requests++;

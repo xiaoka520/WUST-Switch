@@ -1,161 +1,460 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>WUSTSwitch · 模型网关</title>
-  <link rel="stylesheet" href="/style.css">
-  <script type="module" src="/panel.js"></script>
-</head>
-<body>
-  <header class="topbar">
-    <div class="identity"><span class="brand-mark" aria-hidden="true">W</span><strong>WUSTSwitch</strong></div>
-    <div id="status" class="status" role="status"><span></span>等待连接</div>
-  </header>
-  <main>
-    <section class="hero">
-      <div>
-        <span class="caption">WUST HIAGENT</span>
-        <h1>模型网关</h1>
-        <p>查看校园模型、管理学校会话，并通过 OpenAI、Anthropic 或 Gemini 接口调用模型。</p>
-      </div>
-      <div class="hero-address"><label>Web UI 地址</label><code id="address"></code></div>
-    </section>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>WUSTSwitch · 模型网关</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/panel.js"></script>
+  </head>
+  <body>
+    <div id="gate">
+      <section class="card unlock">
+        <div class="brand">
+          <svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+            <path d="M2 8h7l6 18h-7zM12 8h7l6 18h-7zM28 8h7l-5 15-3.5-10z" fill="currentColor" /></svg
+          >WUSTSwitch
+        </div>
+        <h1>登录网关控制台</h1>
+        <form id="admin-form" hidden>
+          <label for="admin-token">面板管理令牌</label>
+          <div class="form-row">
+            <input
+              placeholder="粘贴管理令牌"
+              id="admin-token"
+              type="password"
+              autocomplete="current-password"
+              required
+            />
+            <button type="submit">解锁面板</button>
+          </div>
+          <p>在服务端运行 <code>node src/cli.js admin-token</code> 获取令牌。</p>
+          <p>Docker 用户运行 <code>docker compose exec wustswitch node src/cli.js admin-token</code>。</p>
+        </form>
 
-    <div class="layout">
-      <div class="column">
-        <section class="card catalog">
-          <div class="section-head">
-            <div><h2>模型目录</h2><p id="catalog-info">连接后读取上游模型清单</p></div>
-            <button class="secondary" id="refresh" type="button" disabled>刷新列表</button>
-          </div>
-          <div class="table-scroll">
-            <table>
-              <thead><tr><th scope="col">模型</th><th scope="col">思考档位</th><th scope="col">多模态</th><th scope="col">上下文</th><th scope="col">最大输出</th></tr></thead>
-              <tbody id="models"><tr><td colspan="5" class="placeholder">学校登录后加载模型</td></tr></tbody>
-            </table>
-          </div>
-          <p id="catalog-note" hidden>多模态为 HiAgent 登记能力。推理需要对应的 WS- 模型密钥。</p>
-        </section>
-
-        <section class="card" id="usage" hidden>
-          <div class="section-head"><div><h2>请求与用量</h2><p id="queue"></p></div>
-            <button type="button" class="secondary" id="reload-usage">更新</button></div>
-          <div class="table-scroll"><table><thead><tr><th>模型</th><th>请求</th><th>失败</th><th>输入</th><th>输出</th><th>缓存命中</th><th>最近状态</th></tr></thead><tbody id="metrics"></tbody></table></div>
-          <p class="endpoint-note">累计用量取自上游返回的 Token 数。未提供缓存数据时显示 —。状态来自最近一次实际调用。</p>
-        </section>
-        <section class="card API">
-          <div class="section-head">
-            <div><h2>API 接入</h2><p>选择客户端使用的协议并复制接口地址。</p></div>
-          </div>
-          <div class="protocols" role="group" aria-label="API 协议">
-            <button class="secondary" data-format="openai" aria-pressed="true">OpenAI</button>
-            <button class="secondary" data-format="anthropic" aria-pressed="false">Anthropic</button>
-            <button class="secondary" data-format="gemini" aria-pressed="false">Gemini</button>
-          </div>
-          <div class="endpoint"><code id="endpoint"></code><button id="copy" class="secondary" type="button">复制</button></div>
-          <p class="endpoint-note" id="method"></p>
-        </section>
-
-      </div>
-      <div class="column">
-        <section class="card connection">
-          <h2>连接管理</h2>
-          <form id="admin-form" hidden>
-            <label for="admin-token">面板管理令牌</label>
-            <div class="form-row">
-              <input id="admin-token" type="password" autocomplete="current-password" required>
-              <button type="submit">解锁面板</button>
-            </div>
-            <p>在服务端运行 <code>node src/cli.js admin-token</code> 获取令牌。</p>
-          </form>
-          <div id="school-controls" hidden>
-            <div class="label-row"><span>学校会话</span><span id="school-state">正在检查</span></div>
-            <div class="actions">
-              <button id="login" type="button" disabled>学校登录</button>
-              <button id="passkey-login" class="secondary" type="button" hidden>通行密钥登录</button>
-            </div>
-            <p id="auth-detail" aria-live="polite"></p>
-            <div class="actions">
-              <button id="cancel-login" class="secondary" type="button" hidden>取消认证</button>
-              <button id="logout" class="secondary" type="button" hidden>退出学校登录</button>
-              <button id="forget-passkey" class="secondary" type="button" hidden>退出并解绑本地凭据</button>
-            </div>
-            <form id="school-password" hidden>
-              <label for="username">学校账号</label>
-              <input id="username" autocomplete="username" required>
-              <label for="school-secret">学校密码</label>
-              <input id="school-secret" type="password" autocomplete="current-password" required>
-              <button id="submit-password" type="submit">登录学校</button>
-            </form>
-            <form id="school-slider" hidden>
-              <p>自动校验未通过。请拖动滑块，让拼图对准缺口。</p>
-              <canvas id="slider-picture" width="280" height="155" aria-label="学校滑块验证码"></canvas>
-              <div id="slider-track"><button id="slider-thumb" type="button" aria-label="拖动学校验证码滑块">→</button></div>
-              <p id="slider-state" aria-live="polite"></p>
-              <div class="actions">
-                <button id="slider-submit" type="submit" disabled>验证并继续登录</button>
-                <button id="slider-refresh" class="secondary" type="button">换一张</button>
+        <p id="connecting">正在连接网关…</p>
+      </section>
+    </div>
+    <div id="app" hidden>
+      <aside id="sidebar">
+        <div class="brand">
+          <svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+            <path d="M2 8h7l6 18h-7zM12 8h7l6 18h-7zM28 8h7l-5 15-3.5-10z" fill="currentColor" /></svg
+          >WUSTSwitch
+        </div>
+        <nav>
+          <small>工作台</small>
+          <a href="#home"><i data-icon="home"></i>概览</a>
+          <a href="#box"><i data-icon="box"></i>模型目录</a>
+          <a href="#log"><i data-icon="log"></i>请求日志</a>
+          <a href="#chart"><i data-icon="chart"></i>用量统计</a>
+          <small>开发者</small>
+          <a href="#code"><i data-icon="code"></i>API 接入</a>
+          <a href="#key"><i data-icon="key"></i>密钥管理</a>
+          <small>管理</small>
+          <a href="#shield"><i data-icon="shield"></i>学校认证</a>
+          <a href="#settings"><i data-icon="settings"></i>网关设置</a>
+        </nav>
+        <button class="plain" id="lock"><i data-icon="lock"></i>锁定面板</button>
+      </aside>
+      <main>
+        <header>
+          <button
+            id="menu"
+            class="mobile secondary"
+            aria-label="导航菜单"
+            aria-expanded="false"
+            aria-controls="sidebar"
+          >
+            <i data-icon="menu"></i>
+          </button>
+          <h1 id="title">概览</h1>
+          <div id="status" role="status"><span></span>等待连接</div>
+          <button class="secondary icon" id="sync" title="刷新数据" aria-label="刷新数据">
+            <i data-icon="refresh"></i>
+          </button>
+        </header>
+        <div class="content">
+          <section id="home" class="page">
+            <div class="banner">
+              <canvas aria-hidden="true" id="wave"></canvas>
+              <div class="banner-text">
+                <div class="eyebrow">WUST &nbsp; / &nbsp; HIAGENT</div>
+                <h2>模型网关</h2>
+                <div class="base">
+                  <code id="base-url"></code
+                  ><button id="copy-base" title="复制 OpenAI 地址" aria-label="复制 OpenAI 地址">
+                    <i data-icon="copy"></i>
+                  </button>
+                </div>
+                <div class="actions">
+                  <a class="light" href="#code">接入指南 <i data-icon="arrow"></i></a><a href="#key">管理密钥</a>
+                </div>
               </div>
-            </form>
-            <form id="mfa" hidden>
-              <label for="mfa-mode">学校二次验证</label>
-              <select id="mfa-mode"></select>
-              <div class="form-row"><input id="mfa-code" inputmode="numeric" autocomplete="one-time-code" placeholder="验证码" required>
-                <button id="send-code" class="secondary" type="button">获取验证码</button></div>
-              <button type="submit">验证并登录</button>
-            </form>
-            <form id="passkey-form" hidden>
-              <div id="registration-verification" hidden>
-                <label for="registration-mode">登记验证方式</label><select id="registration-mode"></select>
-                <div class="form-row"><input id="registration-code" inputmode="numeric" autocomplete="one-time-code" placeholder="验证码">
-                  <button class="secondary" id="registration-send" type="button">获取验证码</button></div>
+            </div>
+            <div id="stats">
+              <article class="card">
+                <div>
+                  <span class="tile requests"><i data-icon="activity"></i></span>已计量请求
+                </div>
+                <strong id="requests">—</strong>
+                <p id="requests-note"></p>
+              </article>
+              <article class="card">
+                <div>
+                  <span class="tile tokens"><i data-icon="layers"></i></span>Token 用量
+                </div>
+                <strong id="tokens">—</strong>
+                <p id="tokens-note"></p>
+              </article>
+              <article class="card">
+                <div>
+                  <span class="tile success"><i data-icon="check"></i></span>近期成功率
+                </div>
+                <strong id="success">—</strong>
+                <p id="success-note"></p>
+              </article>
+              <article class="card">
+                <div>
+                  <span class="tile available"><i data-icon="box"></i></span>可用模型
+                </div>
+                <strong id="available">—</strong>
+                <p id="available-note"></p>
+              </article>
+            </div>
+            <div class="split">
+              <section class="card">
+                <div class="section-head">
+                  <h2>最近请求</h2>
+                  <a href="#log">查看全部 <i data-icon="arrow"></i></a>
+                </div>
+                <div class="table-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>模型</th>
+                        <th>状态</th>
+                        <th>耗时</th>
+                        <th>时间</th>
+                      </tr>
+                    </thead>
+                    <tbody id="latest"></tbody>
+                  </table>
+                </div>
+              </section>
+              <section class="card">
+                <div class="section-head">
+                  <h2>连接状态</h2>
+                  <a href="#shield">管理 <i data-icon="arrow"></i></a>
+                </div>
+                <div id="layers"></div>
+                <p id="renewal"></p>
+                <a id="connect" href="#shield" class="primary">登录学校</a>
+              </section>
+            </div>
+          </section>
+          <section id="box" class="page card" hidden>
+            <div class="section-head">
+              <h2>上游模型</h2>
+              <button class="secondary" id="refresh" disabled>刷新列表</button>
+            </div>
+            <div class="filters">
+              <input id="search" type="search" placeholder="搜索模型名称" aria-label="搜索模型名称" />
+              <select id="category" aria-label="筛选能力">
+                <option value="">全部能力</option>
+                <option value="text-generation">对话</option>
+                <option value="image">图片输入</option>
+                <option value="video">视频输入</option>
+                <option value="thinking">思考</option>
+                <option value="vision">图像生成</option>
+                <option value="embeddings">向量</option>
+                <option value="reranking">重排</option>
+              </select>
+            </div>
+            <p id="catalog-info"></p>
+            <div class="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">模型</th>
+                    <th scope="col">思考档位</th>
+                    <th scope="col">多模态</th>
+                    <th scope="col">上下文</th>
+                    <th scope="col">最大输出</th>
+                  </tr>
+                </thead>
+                <tbody id="models">
+                  <tr>
+                    <td colspan="5" class="placeholder">学校登录后加载模型</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p id="catalog-note" hidden>多模态为 HiAgent 登记能力。推理需要对应的 WS- 模型密钥。</p>
+          </section>
+          <section id="log" class="page card" hidden>
+            <div class="section-head">
+              <h2>最近 100 次请求</h2>
+              <select id="filter" aria-label="请求状态">
+                <option value="">全部状态</option>
+                <option value="failed">仅失败</option>
+                <option value="ok">仅成功</option>
+              </select>
+            </div>
+            <p>记录本次启动后已结束的模型请求，不保存输入内容和回复。流中断会标为失败。</p>
+            <div class="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>模型</th>
+                    <th>接口</th>
+                    <th>状态</th>
+                    <th>耗时</th>
+                    <th>诊断</th>
+                  </tr>
+                </thead>
+                <tbody id="history"></tbody>
+              </table>
+            </div>
+          </section>
+          <section id="chart" class="page" hidden>
+            <section class="card" id="usage" hidden>
+              <div class="section-head">
+                <div>
+                  <h2>请求与用量</h2>
+                  <p id="queue"></p>
+                </div>
+                <button type="button" class="secondary" id="reload-usage">更新</button>
               </div>
-              <button type="submit">登记学校通行密钥</button>
-            </form>
-            <section id="connected-actions" class="school" hidden>
-              <div class="actions">
+              <div class="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>模型</th>
+                      <th>请求</th>
+                      <th>失败</th>
+                      <th>输入</th>
+                      <th>输出</th>
+                      <th>缓存命中</th>
+                      <th>最近状态</th>
+                    </tr>
+                  </thead>
+                  <tbody id="metrics"></tbody>
+                </table>
+              </div>
+              <p class="endpoint-note">
+                累计统计不包含 400、404。用量取自上游返回的 Token 数。未提供缓存数据时显示 —。状态来自最近一次实际调用。
+              </p>
+            </section>
+          </section>
+          <section id="code" class="page" hidden>
+            <section class="card API">
+              <div class="section-head">
+                <div>
+                  <h2>API 接入</h2>
+                  <p>选择客户端使用的协议并复制接口地址。</p>
+                </div>
+              </div>
+              <div class="protocols" role="group" aria-label="API 协议">
+                <button class="secondary" data-format="openai" aria-pressed="true">OpenAI</button>
+                <button class="secondary" data-format="anthropic" aria-pressed="false">Anthropic</button>
+                <button class="secondary" data-format="gemini" aria-pressed="false">Gemini</button>
+              </div>
+              <div class="endpoint">
+                <code id="endpoint"></code><button id="copy" class="secondary" type="button">复制</button>
+              </div>
+              <p class="endpoint-note" id="method"></p>
+            </section>
+
+            <section class="card">
+              <div class="section-head">
+                <h2>请求示例</h2>
+                <button class="secondary" id="copy-example">复制命令</button>
+              </div>
+              <p>将 <code>WS_API_KEY</code> 环境变量设为<a href="#key">网关密钥</a>。命令不会包含真实密钥。</p>
+              <div class="filters">
+                <select aria-label="请求接口" id="operation">
+                  <option value="chat/completions">Chat Completions</option>
+                  <option value="responses">Responses</option>
+                  <option value="embeddings">Embeddings</option>
+                  <option value="rerank">Rerank</option>
+                  <option value="images/generations">Images</option>
+                </select>
+                <select aria-label="示例模型" id="sample-model"></select>
+              </div>
+              <pre id="example"></pre>
+            </section>
+          </section>
+          <section id="key" class="page" hidden>
+            <section class="card">
+              <div class="section-head">
+                <h2>网关 API 密钥</h2>
                 <button id="generate-key" type="button">生成网关 API 密钥</button>
-                <button id="passkey" class="secondary" type="button">登记通行密钥</button>
               </div>
-              <details id="otp-settings">
-                <summary>自动 OTP 二次验证</summary>
-                <p id="otp-state"></p>
-                <form id="otp-form">
-                  <label for="otp-secret">已有学校 OTP 密钥或 otpauth 链接</label>
-                  <input id="otp-secret" type="password" autocomplete="off" required>
-                  <label for="otp-code">验证器中的六位 OTP</label>
-                  <input id="otp-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required>
-                  <div class="actions"><button type="submit">校验并保存 OTP</button>
-                    <button id="forget-otp" class="secondary" type="button" hidden>移除本地 OTP</button></div>
-                </form>
-              </details>
-              <p id="credential" hidden>学校通行密钥名称 <code id="passkey-name"></code></p>
-              <details id="extra-keys">
-                <summary>附加 API 密钥</summary>
-                <p>各客户端可分开使用，权限与主密钥相同。新增后请立即复制，离开页面后无法再次查看。</p>
-                <div class="form-row"><input id="key-name" aria-label="密钥名称" placeholder="例如 笔记本" maxlength="64"><button type="button" id="add-key">新增</button></div>
-                <div id="key-list"></div>
-              </details>
+              <p>三种协议共用同一密钥。请勿将密钥写入公开代码或截图。</p>
+              <a href="#shield" id="need-login">先登录学校 →</a>
               <div class="key-output" id="key-output" hidden>
-                <label for="key">网关 API 密钥</label>
-                <div class="form-row"><input id="key" type="password" readonly><button id="show-key" type="button" class="secondary">显示</button><button id="copy-key" type="button" class="secondary">复制密钥</button></div>
+                <label id="key-label" for="secret-value">网关 API 密钥</label>
+                <div class="form-row">
+                  <input id="secret-value" type="password" readonly /><button
+                    id="show-key"
+                    type="button"
+                    class="secondary"
+                  >
+                    显示</button
+                  ><button id="copy-key" type="button" class="secondary">复制密钥</button>
+                </div>
               </div>
             </section>
-          </div>
-          <div id="web-access" class="web-access" hidden>
-            <div class="label-row">
-              <span id="web-access-label">允许局域网访问面板</span>
-              <button id="web-access-switch" class="secondary" type="button" role="switch" aria-checked="false"
-                aria-labelledby="web-access-label" aria-describedby="web-access-detail" disabled>关闭</button>
+            <section class="card">
+              <details id="extra-keys" open>
+                <summary>附加 API 密钥</summary>
+                <p>各客户端可分开使用，权限与主密钥相同。新增后请立即复制，离开页面后无法再次查看。</p>
+                <div class="form-row">
+                  <input id="key-name" aria-label="密钥名称" placeholder="例如 笔记本" maxlength="64" /><button
+                    type="button"
+                    id="add-key"
+                  >
+                    新增
+                  </button>
+                </div>
+                <div id="key-list"></div>
+              </details>
+            </section>
+          </section>
+          <section id="shield" class="page" hidden>
+            <div class="card">
+              <h2>学校会话</h2>
+              <div id="school-controls" hidden>
+                <p id="auth-help"></p>
+                <div class="label-row"><span>认证状态</span><span id="school-state">正在检查</span></div>
+                <div class="actions">
+                  <button id="login" type="button" disabled>学校登录</button>
+                  <button id="passkey-login" class="secondary" type="button" hidden>通行密钥登录</button>
+                </div>
+                <p id="auth-detail" aria-live="polite"></p>
+                <div class="actions">
+                  <button id="cancel-login" class="secondary" type="button" hidden>取消认证</button>
+                  <button id="logout" class="secondary" type="button" hidden>退出学校登录</button>
+                  <button id="forget-passkey" class="secondary" type="button" hidden>退出并解绑本地凭据</button>
+                </div>
+                <form id="school-password" hidden>
+                  <label for="username">学校账号</label>
+                  <input id="username" autocomplete="username" required />
+                  <label for="school-secret">学校密码</label>
+                  <input id="school-secret" type="password" autocomplete="current-password" required />
+                  <button id="submit-password" type="submit">登录学校</button>
+                </form>
+                <form id="school-slider" hidden>
+                  <p>自动校验未通过。请拖动滑块，让拼图对准缺口。</p>
+                  <canvas id="slider-picture" width="280" height="155" aria-label="学校滑块验证码"></canvas>
+                  <div id="slider-track">
+                    <button id="slider-thumb" type="button" aria-label="拖动学校验证码滑块">→</button>
+                  </div>
+                  <p id="slider-state" aria-live="polite"></p>
+                  <div class="actions">
+                    <button id="slider-submit" type="submit" disabled>验证并继续登录</button>
+                    <button id="slider-refresh" class="secondary" type="button">换一张</button>
+                  </div>
+                </form>
+                <form id="mfa" hidden>
+                  <label for="mfa-mode">学校二次验证</label>
+                  <select id="mfa-mode"></select>
+                  <div class="form-row">
+                    <input
+                      id="mfa-code"
+                      inputmode="numeric"
+                      autocomplete="one-time-code"
+                      placeholder="验证码"
+                      required
+                    />
+                    <button id="send-code" class="secondary" type="button">获取验证码</button>
+                  </div>
+                  <button type="submit">验证并登录</button>
+                </form>
+                <form id="passkey-form" hidden>
+                  <div id="registration-verification" hidden>
+                    <label for="registration-mode">登记验证方式</label
+                    ><select id="registration-mode"></select>
+                    <div class="form-row">
+                      <input
+                        id="registration-code"
+                        inputmode="numeric"
+                        autocomplete="one-time-code"
+                        placeholder="验证码"
+                      />
+                      <button class="secondary" id="registration-send" type="button">获取验证码</button>
+                    </div>
+                  </div>
+                  <button type="submit">登记学校通行密钥</button>
+                </form>
+                <section id="connected-actions" class="school" hidden>
+                  <div class="actions">
+                    <button id="passkey" class="secondary" type="button">登记通行密钥</button>
+                  </div>
+                  <details id="otp-settings">
+                    <summary>自动 OTP 二次验证</summary>
+                    <p id="otp-state"></p>
+                    <form id="otp-form">
+                      <label for="otp-secret">已有学校 OTP 密钥或 otpauth 链接</label>
+                      <input id="otp-secret" type="password" autocomplete="off" required />
+                      <label for="otp-code">验证器中的六位 OTP</label>
+                      <input
+                        id="otp-code"
+                        inputmode="numeric"
+                        autocomplete="one-time-code"
+                        pattern="[0-9]{6}"
+                        required
+                      />
+                      <div class="actions">
+                        <button type="submit">校验并保存 OTP</button>
+                        <button id="forget-otp" class="secondary" type="button" hidden>移除本地 OTP</button>
+                      </div>
+                    </form>
+                  </details>
+                  <p id="credential" hidden>学校通行密钥名称 <code id="passkey-name"></code></p>
+                </section>
+              </div>
             </div>
-            <p id="web-access-detail" aria-live="polite"></p>
-          </div>
-          <p id="feedback" class="feedback" aria-live="polite"></p>
-        </section>
-
-      </div>
+          </section>
+          <section id="settings" class="page" hidden>
+            <div class="card">
+              <h2>面板访问</h2>
+              <p>Web UI 地址 &nbsp; <code id="address"></code></p>
+              <div id="web-access" class="web-access" hidden>
+                <div class="label-row">
+                  <span id="web-access-label">允许局域网访问面板</span>
+                  <button
+                    id="web-access-switch"
+                    class="secondary"
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    aria-labelledby="web-access-label"
+                    aria-describedby="web-access-detail"
+                    disabled
+                  >
+                    关闭
+                  </button>
+                </div>
+                <p id="web-access-detail" aria-live="polite"></p>
+              </div>
+            </div>
+            <div class="card">
+              <h2>旧会话清理</h2>
+              <p>仅匹配当前 HiAgent 工作区内名称为 WUSTSwitch 的对话，包括同名的手动对话。删除后无法恢复。</p>
+              <div class="actions">
+                <button class="secondary" id="preview">预览匹配数量</button
+                ><button id="clean" hidden>删除匹配会话</button>
+              </div>
+              <p id="matches"></p>
+            </div>
+          </section>
+        </div>
+      </main>
     </div>
-  </main>
-</body>
+    <p id="feedback" role="status"></p>
+  </body>
 </html>
