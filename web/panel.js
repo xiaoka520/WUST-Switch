@@ -26,6 +26,8 @@ const paths = {
   refresh: 'M20 10a8 8 0 0 0-14-3L3 10m0-6v6h6 M4 14a8 8 0 0 0 14 3l3-3m0 6v-6h-6',
   copy: 'M9 9h12v12H9z M5 15H3V3h12v2',
   arrow: 'M4 12h16m-6-6 6 6-6 6',
+  speed: 'M3 18a10 10 0 1 1 18 0H3z M12 14l5-6 M12 14h.1',
+  cache: 'M3 6a9 3 0 1 0 18 0 9 3 0 1 0-18 0v12a9 3 0 0 0 18 0V6 M3 12a9 3 0 0 0 18 0',
   activity: 'M2 12h5l3-8 4 16 3-8h5',
   layers: 'M2 7l10-5 10 5-10 5z M2 12l10 5 10-5 M2 17l10 5 10-5',
   check: 'M21 12a9 9 0 1 1-9-9q3 0 5 1 M8 11l4 4 9-10'
@@ -729,6 +731,13 @@ get('web-access-switch').addEventListener('click', () =>
   })
 );
 
+function cacheRate(cached, measured) {
+  return measured ? ((100 * cached) / measured).toFixed(1) + '%' : '—';
+}
+function speedText(sample) {
+  if (!sample?.tps) return '—';
+  return number.format(Number(sample.tps.toFixed(1))) + ' tok/s' + (sample.kind === 'overall' ? ' · 全程' : '');
+}
 async function showUsage() {
   const usage = await call('/admin/usage');
   statistics(usage);
@@ -739,16 +748,17 @@ async function showUsage() {
   for (const [id, m] of Object.entries(usage.models).sort((a, b) => b[1].lastAt - a[1].lastAt)) {
     const row = rows.insertRow();
     row.title = new Date(m.lastAt).toLocaleString();
-    const hit = m.measured ? ((100 * m.cached) / m.measured).toFixed(1) + '%' : '—';
-    for (const value of [id, m.requests, m.errors, m.input, m.output, hit, 'HTTP ' + m.lastStatus]) {
+    const cached = m.cached ?? 0;
+    const values = [
+      id, m.requests, m.errors, m.input, m.output,
+      m.measured ? cached : '—', m.measured ? m.measured - cached : '—', cacheRate(cached, m.measured),
+      speedText(m.lastGeneration), 'HTTP ' + m.lastStatus
+    ];
+    for (const value of values) {
       row.insertCell().textContent = typeof value === 'number' ? number.format(value) : value;
     }
   }
-  if (!rows.rows.length) {
-    const empty = rows.insertRow().insertCell();
-    empty.colSpan = 7;
-    empty.textContent = '还没有调用记录';
-  }
+  if (!rows.rows.length) empty(rows, '还没有调用记录');
 }
 async function showKeys() {
   const keys = await call('/admin/keys');
@@ -883,6 +893,21 @@ function statistics(usage) {
     compact.format(sum('input') + sum('output')),
     '输入 ' + compact.format(sum('input')) + ' · 输出 ' + compact.format(sum('output'))
   );
+  const cached = sum('cached'), measured = sum('measured');
+  metric('cache', cacheRate(cached, measured), measured
+    ? '命中 ' + compact.format(cached) + ' · 未命中 ' + compact.format(measured - cached)
+    : '暂无缓存明细');
+  const [model, latest] = Object.entries(usage.models)
+    .filter(([, row]) => row.lastGeneration)
+    .sort((a, b) => b[1].lastGeneration.at - a[1].lastGeneration.at)[0] ?? [];
+  const sample = latest?.lastGeneration;
+  metric('speed', sample?.tps ? number.format(Number(sample.tps.toFixed(1))) : '—', model ?? '等待对话请求');
+  if (sample?.tps) {
+    const unit = document.createElement('small');
+    unit.textContent = sample.kind === 'overall' ? ' tok/s · 全程' : ' tok/s';
+    get('speed').append(unit);
+  }
+  get('speed-note').title = model ? model + ' · ' + new Date(sample.at).toLocaleString() : '';
   recent = usage.recent ?? [];
   const errors = recent.filter((r) => r.status >= 400).length;
   metric(

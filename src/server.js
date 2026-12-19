@@ -143,6 +143,18 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
     let format = 'openai';
     const started = Date.now();
     let release, measuredModel, counts, failed, endpoint, reason;
+    let inferenceStart, firstDelta, lastDelta;
+    function markDelta() {
+      lastDelta = performance.now();
+      firstDelta ??= lastDelta;
+    }
+    function timing() {
+      if (inferenceStart == null || signal.aborted || failed) return;
+      // Buffered chunks can arrive together. Use the whole inference interval in that case.
+      const span = lastDelta - firstDelta;
+      return span >= 100 ? {ms: span, kind: 'stream'} :
+        {ms: performance.now() - inferenceStart, kind: 'overall'};
+    }
     async function begin() {
       if (!usage) return;
       release = await usage.enter(signal);
@@ -296,6 +308,7 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
         measure(body?.model);
         if (native[1] === 'responses') await documents(body);
         const owner = native[1] === 'responses' && body?.store === true ? await scope() : null;
+        if (endpoint === 'responses') inferenceStart = performance.now();
         const result = await agent.native(native[1], body, signal);
         if (!body.stream) {
           if (owner) cache.remember(owner,result);
@@ -303,6 +316,7 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
           return json(response, 200, result);
         }
         for await (const frame of result) {
+          if (frame.name.endsWith('.delta') && frame.data.delta) markDelta();
           if (owner && frame.data.response) cache.remember(owner,frame.data.response,
             ['response.created','response.in_progress'].includes(frame.name) ? controller : undefined);
           if (frame.data.response?.usage) counts = frame.data.response.usage;
@@ -326,11 +340,13 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
         endpoint = match ? match[2] : format === 'anthropic' ? 'messages' : 'chat/completions';
         measure(routeModel ?? body?.model);
         const input = normalize(format, await documents(body), routeModel, routeStream);
+        inferenceStart = performance.now();
         if (format === 'openai' && (body.n > 1 || body.logprobs || body.top_logprobs != null)) {
           if (!agent.candidates) throw new HttpError(400, '演示模式不支持候选输出');
           const reply = await agent.candidates(input,signal);
           if (!input.stream) { counts = reply.usage; return json(response,200,reply); }
           for await (const frame of reply) {
+            if (frame.data.choices?.some(c => c.delta?.content || c.delta?.reasoning_content)) markDelta();
             if (frame.data.usage) counts = frame.data.usage;
             if (!response.headersSent) response.writeHead(200, {'Content-Type':'text/event-stream; charset=utf-8','X-Accel-Buffering':'no'});
             await writeFrame(response,frame,signal);
@@ -349,6 +365,7 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
           let combined = '', reasoning = '';
           for (; !next.done; next = await iterator.next()) {
             const event = next.value;
+            if (event.text || event.reasoning || event.toolDelta?.length) markDelta();
             if (event.toolDelta) await writeFrame(response, result.toolDelta(event.toolDelta), signal);
             if (event.reasoning && (format === 'openai' || input.includeThoughts)) {
               if (input.stream) { for (const f of [result.reasoning(event.reasoning)].flat()) await writeFrame(response, f, signal); }
@@ -393,7 +410,7 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
     } finally {
       release?.();
       if (measuredModel) usage.record(measuredModel, signal.aborted ? 499 : failed ?? response.statusCode, counts,
-        {endpoint, duration: Date.now() - started, reason: signal.aborted ? undefined : reason});
+        {endpoint, duration: Date.now() - started, reason: signal.aborted ? undefined : reason}, timing());
     }
   });
 }

@@ -65,7 +65,7 @@ export async function runtime(directory) {
       return () => { if (queue.length) queue.shift()(); else active--; };
     },
     status() { return {active, limit, queued: queue.length, recent, models: Object.fromEntries(rows)}; },
-    record(model, status, usage, details) {
+    record(model, status, usage, details, timing) {
       // Keep only bounded diagnostic metadata in memory, including rejected requests.
       if (details) {
         recent.unshift({at: Date.now(), model, status, ...details});
@@ -81,9 +81,15 @@ export async function runtime(directory) {
       // HiAgent emits both token dialects and fills the unused one with zeros.
       const input = count(usage?.input_tokens) || count(usage?.prompt_tokens) || count(usage?.input);
       row.input += input;
-      row.output += count(usage?.output_tokens) || count(usage?.completion_tokens) || count(usage?.output);
+      const output = count(usage?.output_tokens) || count(usage?.completion_tokens) || count(usage?.output);
+      row.output += output;
+      if (timing && status < 400) {
+        row.lastGeneration = {at: row.lastAt, kind: timing.kind,
+          tps: output && timing.ms >= 1 ? output * 1000 / timing.ms : null};
+      }
       const cached = [usage?.input_tokens_details?.cached_tokens, usage?.prompt_tokens_details?.cached_tokens,
-        usage?.cache_read_input_tokens, usage?.cached].filter(n => Number.isSafeInteger(n) && n >= 0);
+        usage?.cache_read_input_tokens, usage?.cached, usage?.raw?.input_tokens_details?.cached_tokens,
+        usage?.raw?.cache_read_input_tokens].filter(n => Number.isSafeInteger(n) && n >= 0);
       if (cached.length && input) {
         row.measured += input;
         row.cached += Math.min(input, Math.max(...cached));

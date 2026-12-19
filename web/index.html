@@ -108,6 +108,20 @@
                 <strong id="tokens">—</strong>
                 <p id="tokens-note"></p>
               </a>
+              <a class="card" href="#chart" title="查看各模型缓存用量">
+                <div>
+                  <span class="tile cache"><i data-icon="cache"></i></span>缓存命中率
+                </div>
+                <strong id="cache">—</strong>
+                <p id="cache-note"></p>
+              </a>
+              <a class="card" href="#chart" title="查看各模型最近一次输出速度">
+                <div>
+                  <span class="tile speed"><i data-icon="speed"></i></span>最近输出速度
+                </div>
+                <strong id="speed">—</strong>
+                <p id="speed-note"></p>
+              </a>
               <a class="card" href="#log" title="查看请求日志">
                 <div>
                   <span class="tile success"><i data-icon="check"></i></span>近期成功率
@@ -237,7 +251,10 @@
                       <th>失败</th>
                       <th>输入</th>
                       <th>输出</th>
-                      <th>缓存命中</th>
+                      <th>命中 Token</th>
+                      <th>未命中 Token</th>
+                      <th>命中率</th>
+                      <th>最近输出速度</th>
                       <th>最近状态</th>
                     </tr>
                   </thead>
@@ -245,7 +262,7 @@
                 </table>
               </div>
               <p class="endpoint-note">
-                累计统计不包含 400、404。用量取自上游返回的 Token 数。未提供缓存数据时显示 —。状态来自最近一次实际调用。
+                累计统计不包含 400、404。用量取自上游返回的 Token 数。未上报缓存信息的输入不计入命中或未命中。速度按最近一次成功的对话请求估算，流式按首末输出片段间隔计算，标注「全程」时包含首字等待。
               </p>
             </section>
           </section>

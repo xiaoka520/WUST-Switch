@@ -269,7 +269,7 @@ header {
   grid-template-columns: minmax(0, 1fr);
 }
 #stats {
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 #stats a {
   display: block;
@@ -408,6 +408,24 @@ header {
   border-radius: 10px;
   background: var(--soft);
   color: var(--accent);
+}
+.cache {
+  background: #e4f5fa;
+  color: #10849c;
+}
+.speed {
+  background: #ffebf2;
+  color: #c7497a;
+}
+#speed-note {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#speed small, #cache small {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: normal;
 }
 .tokens {
   background: #e9f2ff;
