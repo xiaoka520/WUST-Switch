@@ -96,3 +96,7 @@ node src/cli.js admin-token
 ## 更多说明
 
 [更新日志](CHANGELOG.md) · [命令行与高级设置](docs/guide.md) · [API 接口文档](docs/guide.md#api) · [模型接入实测](docs/hiagent-tools.md) · [非商业许可证](LICENSE)
+
+## 技术参考
+
+[WUSTFoundation](https://github.com/xiaoka520/WUSTFoundation)
