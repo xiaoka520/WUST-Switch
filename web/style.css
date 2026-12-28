@@ -876,3 +876,7 @@ form > button {
 #log .tools select {max-width:min(205px,100%)}
 #key-table td:last-child {white-space:normal;min-width:180px}
 #key-table small {font:12px monospace;margin-top:4px}
+#release-details {max-width:none;margin-bottom:14px}
+#release-notes {white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto}
+#update-time {padding:6px 10px}
+#auto-update {accent-color:var(--accent)}

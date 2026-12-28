@@ -163,6 +163,7 @@ export async function runtime(directory) {
   cleanup.unref();
   return {
     settings: opts,
+    async flush() { while (writing) await wait(20); },
     async configure(patch) { await config.save(patch); drain(); trim(); await persist(); },
     logs() { trim(); return recent; },
     keyStats(id) { return byKey.get(id); },

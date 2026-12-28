@@ -14,6 +14,9 @@ import { HttpError } from './protocol.js';
 const help = `WUSTSwitch
 
   serve [--demo] [--port 8765] [--web-port 8766]   启动 API 和 Web UI
+  update [check|status|vX.Y.Z]  检查版本、查看进度或安装更新
+  update auto HH:MM [preview]   北京时间定时更新，使用 update off 关闭
+  rollback                      回滚上一次更新
   admin-token                   显示 Web UI 管理令牌
   key                           登录后生成并显示网关 API 密钥
   status                        查看当前上游与会话状态
@@ -185,6 +188,12 @@ async function main() {
   const webBase = 'http://127.0.0.1:' + webPort;
   if (command === 'serve') {
     if (port === webPort) throw new Error('API 和 Web UI 需要使用不同的端口');
+    if (!process.send || process.env.WS_SUPERVISED !== '1') {
+      return (await import('./updater.js')).supervise(directory);
+    }
+    process.once('disconnect',()=>process.exit(1));
+    const {updateBridge} = await import('./updater.js');
+    const lifecycle = {active:0,draining:true,control:updateBridge()};
     const apiHost = process.env.WS_API_BIND_HOST ?? process.env.WS_BIND_HOST ?? '127.0.0.1';
     const webHostOverride = process.env.WS_WEB_BIND_HOST;
     const webPublishHost = process.env.WS_WEB_PUBLISH_HOST;
@@ -205,7 +214,7 @@ async function main() {
     const keys = credentials(directory);
     const usage = await runtime(directory);
     if (session) session.settings = usage.settings;
-    const options = {agent, usage, schoolSession: session, keys, adminToken, label, apiOrigin, apiPublicPort};
+    const options = {lifecycle, agent, usage, schoolSession: session, keys, adminToken, label, apiOrigin, apiPublicPort};
     const api = gateway({...options, listener: 'api'});
     const webAccess = () => ({host: webPublishHost ?? webHost, source: webPublishHost !== undefined ? 'compose'
       : webHostOverride !== undefined ? 'environment' : 'panel'});
@@ -260,20 +269,60 @@ async function main() {
       await listen(api, port, apiHost);
       web = await openWeb(webHost);
     } catch (error) { close(); throw error; }
-    console.log('WUSTSwitch API · ' + apiBase + '\nWUSTSwitch Web UI · ' + webBase);
-    if (session) session.ready.then(() => { if (session.status === 'restoring') void session.renew(); }).catch(error => console.error(error.message));
-    const interval = 3 * 60_000;
-    if (session) session.nextCheck = Date.now() + interval;
-    const timer = session && setInterval(() => {
+    let timer, checking = false, activated = false;
+    function activate() {
+      lifecycle.draining = false;
+      if (activated) return;
+      activated = true;
+      console.log('WUSTSwitch API · ' + apiBase + '\nWUSTSwitch Web UI · ' + webBase);
+      if (!session) return;
+      if (session.status === 'restoring') void session.renew().catch(()=>{});
+      const interval = 3 * 60_000;
       session.nextCheck = Date.now() + interval;
-      void agent.check();
-    }, interval);
-    timer?.unref();
-    for (const signal of ['SIGINT', 'SIGTERM']) {
-      process.once(signal, async () => {
-        clearInterval(timer);
-        close();
-      });
+      timer = setInterval(async () => {
+        session.nextCheck = Date.now() + interval;
+        if (lifecycle.draining || checking) return;
+        checking = true;
+        try { await agent.check(); } finally { checking = false; }
+      }, interval);
+      timer.unref();
+    }
+    async function stop() {
+      clearInterval(timer);
+      close();
+      await usage.flush();
+      process.exit(0);
+    }
+    for (const signal of ['SIGINT','SIGTERM']) process.once(signal,stop);
+    process.on('message',async msg=>{
+      if (msg.type==='stop') return stop();
+      if (msg.type==='activate') activate();
+      if (msg.type==='drain') {
+        lifecycle.draining=true;
+        while (lifecycle.draining) {
+          if (!lifecycle.active && !checking && !(await session?.publicState())?.authPending) {
+            await usage.flush();
+            if (lifecycle.draining) process.send({type:'drained'});
+            break;
+          }
+          await new Promise(resolve=>setTimeout(resolve,250));
+        }
+      }
+    });
+    // Exercise both listeners without sending a school request.
+    async function probe(server,path,expected) {
+      const {address,port} = server.address();
+      const host = address==='0.0.0.0'?'127.0.0.1':address==='::'?'[::1]':address.includes(':')?'['+address+']':address;
+      const response=await fetch('http://'+host+':'+port+path,{signal:AbortSignal.timeout(5000)});
+      if(response.status!==expected) throw Error('服务健康检查未通过');
+      await response.arrayBuffer();
+    }
+    try {
+      await Promise.all([session?.ready,keys.list(),probe(api,'/v1/models',401),probe(web,'/',200),probe(web,'/panel.js',200)]);
+      process.send({type:'ready',tag:(await import('./releases.js')).baseTag});
+    } catch (error) {
+      close();
+      throw error;
     }
     return;
   }
@@ -293,6 +342,36 @@ async function main() {
     if (!response.ok) throw new Error((await response.json()).error?.message ?? '网关请求失败');
     return response;
   };
+  if (command === 'update' || command === 'rollback') {
+    const [arg,time,channel] = rest;
+    if (command==='rollback' && rest.length) throw Error('用法：rollback');
+    if (arg==='auto' && !time) throw Error('用法：update auto HH:MM [stable|preview]');
+    const send=body=>requestJSON(request,'/admin/update',body);
+    if (arg==='check') {
+      const state=await send({action:'list'});
+      console.log('当前版本',state.current);
+      console.table(state.releases.map(r=>({version:r.tag,channel:r.preview?'preview':'stable',installable:!!r.digest})));
+      return;
+    }
+    if (arg==='status') return console.log(await send());
+    if (arg==='auto'||arg==='off') {
+      const {policy}=await send();
+      return console.log((await send({action:'schedule',auto:arg==='auto',time:time??policy.time,channel:channel??policy.channel})).policy);
+    }
+    const state=await send({action:command==='rollback'?'rollback':'install',tag:arg});
+    console.log('已提交更新任务',state.target??'');
+    let last;
+    for(let n=0;n<800;n++) {
+      await new Promise(resolve=>setTimeout(resolve,1000));
+      const progress=await send().catch(()=>null);
+      if(!progress) continue;
+      if(progress.phase!==last) console.log(progress.phase,progress.message??'');
+      last=progress.phase;
+      if(progress.phase==='failed') throw Error(progress.message);
+      if(!progress.busy) return console.log('当前版本',progress.current);
+    }
+    throw Error('等待超时，请使用 update status 查看进度');
+  }
   if (command === 'status') console.log(JSON.stringify(await (await request('/admin/status')).json(), null, 2));
   else if (command === 'check-model') {
     const model = values.model;
@@ -381,4 +460,4 @@ async function main() {
   } else throw new Error('未知命令\n' + help);
 }
 
-main().catch(error => { console.error(error.message); process.exitCode = 1; });
+main().catch(error => { console.error(error.message); if (process.send) process.exit(1); process.exitCode = 1; });

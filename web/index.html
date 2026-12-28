@@ -500,7 +500,22 @@
               </form>
             </section>
             <section class="card"><div class="section-head"><h2 id="version">版本</h2><button class="secondary" id="check-release">检查更新</button></div>
-              <a href="https://github.com/xiaoka520/WUST-Switch/releases" target="_blank" rel="noreferrer" id="release-link">查看 GitHub 发布记录 ↗</a></section>
+              <p id="update-status" role="status">读取更新状态…</p>
+              <div class="tools">
+                <select id="release-select" aria-label="可用版本"><option value="">最新版本</option></select>
+                <button id="install-release" disabled>立即更新</button>
+                <button class="secondary" id="rollback" disabled>回滚</button>
+                <a href="https://github.com/xiaoka520/WUST-Switch/releases" target="_blank" rel="noreferrer" id="release-link">发布记录 ↗</a>
+              </div>
+              <details id="release-details" hidden><summary>更新内容</summary><p id="release-notes"></p></details>
+              <div class="tools">
+                <label><input type="checkbox" id="auto-update"> 自动更新</label>
+                <select id="release-channel" aria-label="更新通道"><option value="stable">仅正式版</option><option value="preview">含预发布版</option></select>
+                <label>北京时间 <input id="update-time" type="time" required value="04:00"></label>
+                <button class="secondary" id="save-update">保存计划</button>
+              </div>
+              <p>每天到点检查，离线时下次启动补查。安装期间继续服务，切换时暂停接收新请求。新版启动失败自动回滚，保留数据。</p>
+            </section>
             <div class="card">
               <h2>面板访问</h2>
               <p>Web UI 地址 &nbsp; <code id="address"></code></p>

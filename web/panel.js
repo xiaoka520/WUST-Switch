@@ -856,7 +856,7 @@ async function loadPanel() {
   get('admin-form').hidden = true;
   get('school-controls').hidden = false;
   setStatus(status);
-  await Promise.all([showUsage(),loadSettings()]);
+  await Promise.all([showUsage(),loadSettings(),pollUpdate()]);
   renderModels(ready ? (await call('/admin/models')).models : []);
 }
 get('admin-form').addEventListener('submit', (event) => {
@@ -1067,6 +1067,8 @@ setInterval(async () => {
   try {
     const status = await call('/admin/status');
     if (loading) return;
+    if (status.version!==get('version').dataset.version && !updateBusy) return pollUpdate();
+    if (!updateBusy && !get('settings').hidden) void pollUpdate();
     setStatus(status);
     if (ready && !catalog.length) renderModels((await call('/admin/models')).models);
     if (['', 'home', 'log', 'chart'].includes(location.hash.slice(1))) await showUsage();
@@ -1400,10 +1402,80 @@ get('renew-now').onclick=()=>run(async()=>{
   setStatus(state);
   feedback(ok?'学校会话已续期':state.lastError?.message??'暂未续期，请检查验证任务或等待 30 秒后重试',!ok);
 });
+const phases={checking:'检查可用版本',installing:'下载、校验并安装依赖',draining:'等待请求与认证完成',
+  backup:'备份状态数据',switching:'正在切换并检查服务',recovering:'新版未能启动，正在恢复'};
+let releaseList=[], updateTimer,updateBusy=false,updatePolicy;
+function selectRelease() {
+  const release=releaseList.find(r=>r.tag===get('release-select').value);
+  get('release-details').hidden=!release;
+  get('release-notes').textContent=release?.notes||'该版本没有更新说明';
+  const current='v'+get('version').dataset.version;
+  get('install-release').disabled=updateBusy || !updatePolicy || Boolean(release&&(!release.digest||release.tag===current||
+    (release.preview&&updatePolicy.channel!=='preview')));
+  get('install-release').textContent=release?'安装 '+release.tag:'立即更新';
+}
+function updateView(state,reset=false) {
+  if(reset || !updatePolicy) {
+    updatePolicy=state.policy;
+    get('auto-update').checked=state.policy.auto;
+    get('release-channel').value=state.policy.channel;
+    get('update-time').value=state.policy.time;
+  }
+  if(state.releases) {
+    releaseList=state.releases;
+    const select=get('release-select');
+    select.replaceChildren(new Option('最新版本',''));
+    for(const r of releaseList) {
+      const opt=new Option(r.tag+(r.preview?' · 预发布':'')+(!r.digest?' · 无更新包':''),r.tag);
+      select.add(opt);
+    }
+    const latest=releaseList.find(r=>!r.preview||state.policy.channel==='preview');
+    if(latest) {
+      if(latest.digest) select.value=latest.tag;
+      get('release-link').textContent='最新发布 · '+latest.tag+(latest.digest?'':' · 无更新包')+' ↗';
+    }
+  }
+
+  updateBusy=state.busy;
+  get('rollback').textContent='回滚'+(state.previous?'至 '+state.previous:'');
+  get('rollback').disabled=state.busy||!state.previous;
+  for(const id of ['check-release','save-update','release-select']) get(id).disabled=state.busy;
+  get('update-status').textContent=state.busy?(phases[state.phase]??'更新中')+' '+(state.target??''):
+    (state.message||'更新器已就绪')+' · '+(state.policy.auto?'每日 '+state.policy.time:'自动更新已关闭');
+  selectRelease();
+  clearTimeout(updateTimer);
+  if(state.busy) updateTimer=setTimeout(pollUpdate,1400);
+  else if(state.current!=='v'+get('version').dataset.version) location.reload();
+}
+async function pollUpdate() {
+  try { updateView(await call('/admin/update')); }
+  catch(e) {
+    if(e.status===401) return location.reload();
+    if(e.status===404) {
+      get('update-status').textContent='当前启动方式不提供自更新。';
+      for(const id of ['save-update','check-release','install-release','rollback']) get(id).disabled=true;
+      return;
+    }
+    get('update-status').textContent='正在重新连接网关…';
+    clearTimeout(updateTimer);
+    updateTimer=setTimeout(pollUpdate,3000);
+  }
+}
+get('release-select').onchange=selectRelease;
 get('check-release').onclick=()=>run(async()=>{
-  const {tag}=await call('/admin/version');
-  const newer=tag.replace(/^v/,'').localeCompare(get('version').dataset.version,'en',{numeric:true})>0;
-  get('release-link').textContent=(newer?'有可用更新 · ':'最新发布 · ')+tag+' ↗';
+  updateView(await call('/admin/update',{action:'list'}));
+});
+get('save-update').onclick=()=>run(async()=>{
+  updateView(await call('/admin/update',{action:'schedule',auto:get('auto-update').checked,
+    time:get('update-time').value,channel:get('release-channel').value}),true);
+  feedback('更新计划已保存');
+});
+get('install-release').onclick=()=>run(async()=>{
+  const tag=get('release-select').value||undefined;
+  updateView(await call('/admin/update',{action:'install',tag}));
+});
+get('rollback').onclick=()=>run(async()=>{
+  updateView(await call('/admin/update',{action:'rollback'}));
 });
 
 function clientTemplate() {

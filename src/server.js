@@ -172,7 +172,7 @@ function formatError(response, format, status, message) {
 }
 
 export function gateway({agent, usage, schoolSession, key, keys, adminToken, label, listener = 'api', apiOrigin, apiPublicPort,
-  webAccess, setWebAccess}) {
+  webAccess, setWebAccess, lifecycle}) {
   const cache = new ResponseCache();
   const defaultSize = Number(process.env.WS_MAX_BODY_MIB || 256);
   if (!Number.isSafeInteger(defaultSize) || defaultSize < 1 || defaultSize > 256) {
@@ -186,6 +186,7 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
   return createServer(async (request, response) => {
     let format = 'openai';
     const started = Date.now();
+    let counted = false;
     let keyId = 'main', release, measuredModel, counts, failed, endpoint, reason;
     const maxBodyMiB = usage?.settings?.body ?? defaultSize;
     const requestId = randomUUID();
@@ -264,6 +265,17 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
       } else if (!matchSecret(supplied, expected)) {
         keyId = !isAdmin && await keys?.identify?.(digest => matchSecret(supplied, digest));
         if (!keyId) throw new HttpError(401, '网关 API 密钥无效');
+      }
+
+      if (path === '/admin/update' && adminHash && lifecycle && listener === 'web') {
+        const command = method === 'GET' ? {action:'status'} : method === 'POST' ? await readBody(request,1) : null;
+        if (!command) throw new HttpError(400,'更新请求无效');
+        return json(response,200,await lifecycle.control(command));
+      }
+      if (lifecycle && (method !== 'GET' || path.endsWith('/models'))) {
+        if (lifecycle.draining) throw new HttpError(503,'网关正在切换版本，请稍后重试');
+        lifecycle.active++;
+        counted = true;
       }
 
       if (method === 'POST' && path === '/admin/lock' && adminHash) {
@@ -492,6 +504,7 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
       if (!response.headersSent && error?.retryAfter) response.setHeader('Retry-After', error.retryAfter);
       formatError(response, format, status, error instanceof HttpError ? error.message : '模型网关暂不可用');
     } finally {
+      if (counted) lifecycle.active--;
       release?.();
       if (measuredModel) usage.record(measuredModel, signal.aborted ? 499 : failed ?? response.statusCode, counts,
         {endpoint, keyId, requestId, queueMs, streaming, retries:signal.wsRetryCount ?? 0,
