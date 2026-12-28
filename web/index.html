@@ -234,13 +234,44 @@
             </div>
           </section>
           <section id="chart" class="page" hidden>
+            <section class="card">
+              <div class="section-head">
+                <h2>用量趋势</h2>
+                <div class="trend-options">
+                  <select id="period" aria-label="统计周期">
+                    <option value="7">近 7 天</option><option value="14">近 14 天</option><option value="30" selected>近 30 天</option>
+                  </select>
+                  <select id="dimension" aria-label="分组方式">
+                    <option value="key">按 API 密钥</option><option value="model">按模型</option><option value="endpoint">按调用类型</option>
+                  </select>
+                  <button type="button" class="secondary" id="reload-usage">更新</button>
+                </div>
+              </div>
+              <div id="trend-metrics"></div>
+              <div id="plot">
+                <div id="scale"></div>
+                <div id="bars"></div>
+                <div id="tip" hidden></div>
+              </div>
+              <div id="dates"></div>
+              <div id="legend"></div>
+              <div class="table-scroll">
+                <table>
+                  <thead><tr>
+                    <th id="group-label">API 密钥</th><th>请求</th><th>失败</th><th>成功率</th>
+                    <th>总 Token</th><th>输入</th><th>输出</th><th>命中</th><th>未命中</th><th>命中率</th>
+                  </tr></thead>
+                  <tbody id="breakdown"></tbody>
+                </table>
+              </div>
+              <p class="endpoint-note">按北京时间统计，含今天。每日明细从升级后开始记录，保留 30 天。悬停或点按柱形查看当天明细。</p>
+            </section>
             <section class="card" id="usage" hidden>
               <div class="section-head">
                 <div>
-                  <h2>请求与用量</h2>
+                  <h2>模型累计用量</h2>
                   <p id="queue"></p>
                 </div>
-                <button type="button" class="secondary" id="reload-usage">更新</button>
               </div>
               <div class="table-scroll">
                 <table>
@@ -306,12 +337,13 @@
           </section>
           <section id="key" class="page" hidden>
             <section class="card">
-              <div class="section-head">
-                <h2>网关 API 密钥</h2>
-                <button id="generate-key" type="button">生成网关 API 密钥</button>
-              </div>
-              <p>三种协议共用同一密钥。请勿将密钥写入公开代码或截图。</p>
+              <h2>网关 API 密钥</h2>
+              <p>每把密钥都支持三种协议。为不同客户端单独创建密钥，方便统计用量和撤销访问。新增密钥仅显示一次，请立即复制。</p>
               <a href="#shield" id="need-login">先登录学校 →</a>
+              <form id="new-key" class="form-row">
+                <input id="key-name" aria-label="密钥名称" placeholder="密钥名称，例如 Codex" required maxlength="64" />
+                <button id="add-key" type="submit">新增密钥</button>
+              </form>
               <div class="key-output" id="key-output" hidden>
                 <label id="key-label" for="secret-value">网关 API 密钥</label>
                 <div class="form-row">
@@ -324,21 +356,15 @@
                   ><button id="copy-key" type="button" class="secondary">复制密钥</button>
                 </div>
               </div>
-            </section>
-            <section class="card">
-              <details id="extra-keys" open>
-                <summary>附加 API 密钥</summary>
-                <p>各客户端可分开使用，权限与主密钥相同。新增后请立即复制，离开页面后无法再次查看。</p>
-                <div class="form-row">
-                  <input id="key-name" aria-label="密钥名称" placeholder="例如 笔记本" maxlength="64" /><button
-                    type="button"
-                    id="add-key"
-                  >
-                    新增
-                  </button>
-                </div>
-                <div id="key-list"></div>
-              </details>
+              <div class="table-scroll">
+                <table id="key-table">
+                  <thead><tr><th>名称</th><th>标识</th><th>操作</th></tr></thead>
+                  <tbody>
+                    <tr><td>默认密钥</td><td>main</td><td><button id="generate-key" type="button">生成网关 API 密钥</button></td></tr>
+                  </tbody>
+                  <tbody id="key-list"></tbody>
+                </table>
+              </div>
             </section>
           </section>
           <section id="shield" class="page" hidden>

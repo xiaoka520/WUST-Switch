@@ -28,7 +28,7 @@ const help = `WUSTSwitch
   refresh                       向 HiAgent 刷新模型列表
   usage                         查看模型用量和请求状态
   check-model --model ID        发起一次实际调用检查模型，会消耗用量
-  keys                          查看附加密钥
+  keys                          查看全部网关密钥
   key-add 名称                  生成附加密钥（仅显示一次）
   key-revoke ID                 撤销附加密钥
   models                        列出模型及登记 token 限制

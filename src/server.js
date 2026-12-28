@@ -142,7 +142,7 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
   return createServer(async (request, response) => {
     let format = 'openai';
     const started = Date.now();
-    let release, measuredModel, counts, failed, endpoint, reason;
+    let keyId = 'main', release, measuredModel, counts, failed, endpoint, reason;
     let inferenceStart, firstDelta, lastDelta;
     function markDelta() {
       lastDelta = performance.now();
@@ -211,14 +211,17 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
         if (!matchSecret(request.headers['x-ws-admin'], adminHash) && !matchSecret(cookieToken, webHash)) {
           throw new HttpError(401, '请先打开网关管理面板');
         }
-      } else if (!matchSecret(supplied, expected) && !(keys?.additional && !isAdmin &&
-          (await keys.additional()).some(hash => matchSecret(supplied, hash)))) {
-        throw new HttpError(401, '网关 API 密钥无效');
+      } else if (!matchSecret(supplied, expected)) {
+        keyId = !isAdmin && await keys?.identify?.(digest => matchSecret(supplied, digest));
+        if (!keyId) throw new HttpError(401, '网关 API 密钥无效');
       }
 
       if (method === 'POST' && path === '/admin/lock' && adminHash) {
         response.setHeader('Set-Cookie', 'ws_admin=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/admin');
         return json(response, 200, {});
+      }
+      if (method === 'GET' && path === '/admin/usage/daily' && usage) {
+        return json(response, 200, {days: usage.history(), keys: await keys?.list?.() ?? []});
       }
       if (method === 'GET' && path === '/admin/usage' && usage) return json(response, 200, usage.status());
       if (path === '/admin/keys' && keys?.list) {
@@ -410,7 +413,7 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
     } finally {
       release?.();
       if (measuredModel) usage.record(measuredModel, signal.aborted ? 499 : failed ?? response.statusCode, counts,
-        {endpoint, duration: Date.now() - started, reason: signal.aborted ? undefined : reason}, timing());
+        {endpoint, keyId, duration: Date.now() - started, reason: signal.aborted ? undefined : reason}, timing());
     }
   });
 }

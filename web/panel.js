@@ -117,6 +117,7 @@ function route() {
     for (const id of ['school-secret', 'registration-code', 'mfa-code', 'otp-secret', 'otp-code']) get(id).value = '';
   }
   if (current.hash === '#key' && !get('app').hidden) void showKeys().catch((e) => feedback(e.message, true));
+  if (current.hash === '#chart' && !get('app').hidden && !loading) void showUsage().catch((e) => feedback(e.message, true));
   window.scrollTo(0, 0);
 }
 window.addEventListener('hashchange', route);
@@ -204,7 +205,7 @@ function toggle() {
   get('copy').disabled = !apiBase;
   get('login').disabled = loading || mode !== 'hiagent';
   get('refresh').disabled = loading || !ready;
-  get('generate-key').disabled = loading || !ready;
+  get('generate-key').disabled = get('add-key').disabled = loading || !ready;
   get('passkey').disabled = loading || !ready;
   get('passkey-login').disabled = loading;
   get('logout').disabled = loading;
@@ -279,7 +280,7 @@ function setStatus(result) {
   get('passkey').textContent = result.passkeyNeedsRegistration ? '重新登记通行密钥' : '登记通行密钥';
   get('credential').hidden = !result.passkeyLabel;
   get('passkey-name').textContent = result.passkeyLabel ?? '';
-  get('generate-key').textContent = result.apiKeyCreated ? '显示网关 API 密钥' : '生成网关 API 密钥';
+  get('generate-key').textContent = result.apiKeyCreated ? '查看密钥' : '生成网关 API 密钥';
   if (result.state === 'password') showForm('school-password');
   else if (result.slider && sliderChallenge?.id !== result.slider.id) showSlider(result.slider);
   else if (result.verification && !ready && get('mfa').hidden) showMFA(result.verification);
@@ -676,10 +677,10 @@ get('generate-key').addEventListener('click', () =>
     const result = await call('/admin/key', {});
     if (get('key').hidden) return;
     clearKey();
-    get('key-label').textContent = '主密钥';
+    get('key-label').textContent = '默认密钥';
     get('secret-value').value = result.key;
     get('key-output').hidden = false;
-    get('generate-key').textContent = '显示网关 API 密钥';
+    get('generate-key').textContent = '查看密钥';
     feedback('网关 API 密钥可用于三种协议。');
   })
 );
@@ -759,46 +760,48 @@ async function showUsage() {
     }
   }
   if (!rows.rows.length) empty(rows, '还没有调用记录');
+  if (!get('chart').hidden) renderTrend(await call('/admin/usage/daily'));
 }
 async function showKeys() {
   const keys = await call('/admin/keys');
-  get('key-list').replaceChildren(
-    ...keys.map(({ name, id }) => {
-      const row = document.createElement('div');
-      row.className = 'label-row';
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'secondary';
-      button.textContent = '撤销';
-      button.onclick = () => {
-        if (!confirm('撤销密钥「' + name + '」？使用它的客户端将无法继续请求。')) return;
-        void run(async () => {
-          await call('/admin/keys', { revoke: id });
-          get('key-output').hidden = true;
-          get('secret-value').value = '';
-          await showKeys();
-        });
-      };
-      row.append(name, button);
-      return row;
-    })
-  );
-  if (!keys.length) get('key-list').textContent = '暂无附加密钥';
+  const list = get('key-list');
+  list.replaceChildren();
+  for (const { name, id } of keys) {
+    if (id === 'main') continue;
+    const row = list.insertRow();
+    row.insertCell().textContent = name;
+    row.insertCell().textContent = id;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'secondary';
+    button.textContent = '撤销';
+    button.onclick = () => {
+      if (!confirm('撤销密钥「' + name + '」？使用它的客户端将无法继续请求。')) return;
+      void run(async () => {
+        await call('/admin/keys', { revoke: id });
+        clearKey();
+        await showKeys();
+      });
+    };
+    row.insertCell().append(button);
+  }
 }
-get('add-key').onclick = () =>
-  run(async () => {
-    const { key } = await call('/admin/keys', { name: get('key-name').value });
+get('new-key').onsubmit = (event) => {
+  event.preventDefault();
+  void run(async () => {
+    const name = get('key-name').value.trim();
+    const { key } = await call('/admin/keys', { name });
     get('key-name').value = '';
     if (get('key').hidden) location.hash = 'key';
     clearKey();
-    get('key-label').textContent = '附加密钥 · 仅显示一次，请立即复制';
+    get('key-label').textContent = name + ' · 仅显示一次，请立即复制';
     get('secret-value').value = key;
     get('key-output').hidden = false;
     get('key-output').scrollIntoView({ block: 'nearest' });
-    feedback('附加密钥只显示一次，请立即复制。');
+    feedback('新增密钥只显示一次，请立即复制。');
     await showKeys();
   });
-
+};
 get('reload-usage').onclick = () => run(showUsage);
 async function loadPanel() {
   const status = await call('/admin/status');
@@ -1025,3 +1028,138 @@ setInterval(async () => {
     polling = false;
   }
 }, 10000);
+
+const measures = { total: '总 Token', input: '输入', output: '输出', cached: '缓存命中', requests: '请求', errors: '失败' };
+const palette = ['#6556df', '#36b6d8', '#417df1', '#f9a23d', '#21ad86', '#df669b', '#949cb3'];
+let trend, measure = 'total';
+function element(tag, text) {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  return el;
+}
+for (const [id, label] of Object.entries(measures)) {
+  const button = element('button', label);
+  button.append(element('strong', '—'));
+  button.onclick = () => {
+    measure = id;
+    renderTrend();
+  };
+  button.dataset.measure = id;
+  get('trend-metrics').append(button);
+}
+get('period').onchange = get('dimension').onchange = () => renderTrend();
+
+function renderTrend(data = trend) {
+  if (!data) return;
+  trend = data;
+  const days = data.days.slice(-Number(get('period').value));
+  const dimension = get('dimension').value;
+  const names = new Map(data.keys.map(k => [k.id, k.name]));
+  const label = id => dimension !== 'key' ? id : id === 'main' ? '默认密钥' :
+    (names.get(id) ?? '已撤销') + ' · ' + id.slice(-6);
+  const sums = new Map();
+  const total = {};
+  const fields = [...Object.keys(measures), 'measured'];
+  for (const day of days) {
+    for (const [id, row] of Object.entries(day[dimension] ?? {})) {
+      const sum = sums.get(id) ?? {};
+      for (const field of fields) {
+        const value = field === 'total' ? row.input + row.output : row[field];
+        sum[field] = (sum[field] ?? 0) + value;
+        total[field] = (total[field] ?? 0) + value;
+      }
+      sums.set(id, sum);
+    }
+  }
+  for (const button of get('trend-metrics').children) {
+    const field = button.dataset.measure;
+    const value = total[field] ?? 0;
+    button.setAttribute('aria-pressed', field === measure);
+    button.lastChild.textContent = field === 'cached' && !total.measured ? '—' : compact.format(value);
+    button.title = button.lastChild.textContent === '—' ? '无缓存明细' : number.format(value);
+  }
+  const ids = [...sums.keys()].sort((a,b) => sums.get(b)[measure] - sums.get(a)[measure]);
+  get('group-label').textContent = get('dimension').selectedOptions[0].text.slice(1);
+  const table = get('breakdown');
+  table.replaceChildren();
+  for (const id of ids) {
+    const m = sums.get(id);
+    const row = table.insertRow();
+    for (const value of [label(id), m.requests, m.errors, cacheRate(m.requests - m.errors, m.requests),
+      m.total, m.input, m.output, m.measured ? m.cached : '—', m.measured ? m.measured - m.cached : '—',
+      cacheRate(m.cached, m.measured)]) {
+      row.insertCell().textContent = typeof value === 'number' ? number.format(value) : value;
+    }
+  }
+  if (!ids.length) empty(table, '所选时段暂无请求');
+  const series = ids.filter(id => sums.get(id)[measure] > 0).map(id => ({name:label(id), ids:[id]}));
+  if (series.length > palette.length) {
+    const rest = series.splice(palette.length - 1);
+    series.push({name:'其他 ' + rest.length + ' 项', ids:rest.flatMap(s => s.ids)});
+  }
+  const points = days.map(day => {
+    const values = series.map(group => group.ids.reduce((n, id) => {
+      const row = day[dimension]?.[id];
+      return n + (row ? measure === 'total' ? row.input + row.output : row[measure] : 0);
+    }, 0));
+    return {date:day.date, values, sum:values.reduce((a,b) => a+b, 0)};
+  });
+  drawBars(points, series, measure === 'cached' && !total.measured ? '上游未提供缓存明细' : '所选时段暂无该项用量');
+}
+
+function drawBars(points, series, emptyText) {
+  const bars = get('bars'), tip = get('tip');
+  const max = Math.max(...points.map(p => p.sum));
+  const unit = 10 ** Math.floor(Math.log10(max || 1));
+  const top = Math.ceil(max / unit) * unit;
+  const legend = get('legend');
+  bars.replaceChildren();
+  legend.replaceChildren();
+  tip.hidden = true;
+  get('scale').replaceChildren(...(top ? [top, top / 2, 0].map(n => element('span', compact.format(n))) : []));
+  get('dates').replaceChildren(...[0, 1, 2, 3].map(i =>
+    element('span', points[Math.round(i * (points.length - 1) / 3)].date.slice(5).replace('-', '/'))));
+  if (!max) {
+    bars.append(element('span', emptyText));
+    return;
+  }
+  function marker(i) {
+    const dot = document.createElement('i');
+    dot.style.backgroundColor = palette[i];
+    return dot;
+  }
+  series.forEach(({name}, i) => {
+    const entry = element('span', name);
+    entry.prepend(marker(i));
+    legend.append(entry);
+  });
+  points.forEach(({date, values, sum}, index) => {
+    const bar = document.createElement('button');
+    bar.setAttribute('aria-label', date + ' ' + measures[measure] + ' ' + number.format(sum));
+    values.forEach((value, i) => {
+      if (!value) return;
+      const segment = marker(i);
+      segment.style.height = 100 * value / top + '%';
+      bar.append(segment);
+    });
+    function show() {
+      const heading = element('strong', date);
+      heading.append(element('span', number.format(sum)));
+      tip.replaceChildren(heading);
+      values.forEach((value, i) => {
+        if (!value) return;
+        const item = element('div', series[i].name);
+        item.prepend(marker(i));
+        item.append(element('b', number.format(value)));
+        tip.append(item);
+      });
+      tip.hidden = false;
+      const x = bar.offsetLeft + (index < points.length / 2 ? bar.offsetWidth : -tip.offsetWidth);
+      tip.style.left = Math.max(0, Math.min(x, get('plot').clientWidth - tip.offsetWidth)) + 'px';
+    }
+    bar.onmouseenter = bar.onfocus = bar.onclick = show;
+    bar.onmouseleave = bar.onblur = () => { tip.hidden = true; };
+    bar.onkeydown = e => { if (e.key === 'Escape') tip.hidden = true; };
+    bars.append(bar);
+  });
+}

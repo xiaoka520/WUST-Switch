@@ -21,9 +21,16 @@ export function credentials(directory) {
   const generate = () => 'ws-' + randomBytes(32).toString('hex');
   return {
     async digest() { return digest((await current).key); },
-    async additional() { return ((await current).extra ?? []).map(k => Buffer.from(k.hash, 'hex')); },
+    async identify(matches) {
+      return ((await current).extra ?? []).find(k => matches(Buffer.from(k.hash, 'hex')))?.id;
+    },
     async issue() { return (await update(data => data.key ? data : {...data, key: generate()})).key; },
-    async list() { return ((await current).extra ?? []).map(({id, name}) => ({id, name})); },
+    async list() {
+      const data = await current;
+      const items = (data.extra ?? []).map(({id, name}) => ({id, name}));
+      if (data.key) items.unshift({id: 'main', name: '默认密钥'});
+      return items;
+    },
     async add(name) {
       if (typeof name !== 'string' || !name.trim() || name.length > 64) throw new HttpError(400, '请输入 1 至 64 字的名称');
       const key = generate();
@@ -35,6 +42,7 @@ export function credentials(directory) {
       return {key};
     },
     async revoke(id) {
+      if (id === 'main') throw new HttpError(400, '默认密钥不可撤销');
       await update(data => ({...data, extra: (data.extra ?? []).filter(k => k.id !== id)}));
     }
   };
@@ -43,7 +51,47 @@ export function credentials(directory) {
 export async function runtime(directory) {
   const file = join(directory, 'usage.json');
   const rows = new Map(Object.entries(await readPrivate(file) ?? {}));
-  let pending = Promise.resolve();
+  // Keep the legacy all-time file intact. Daily counters use Beijing dates regardless of container TZ.
+  const historyFile = join(directory, 'usage-daily.json');
+  const day = at => new Date(at + 8 * 3600000).toISOString().slice(0, 10);
+  const daily = new Map();
+  for (const [date, groups] of Object.entries(await readPrivate(historyFile) ?? {})) {
+    daily.set(date, Object.fromEntries(Object.entries(groups).map(([k, v]) => [k, new Map(Object.entries(v))])));
+  }
+  function prune(at) {
+    const oldest = day(at - 29 * 86400000);
+    for (const date of daily.keys()) if (date < oldest) daily.delete(date);
+  }
+  function serialize(groups) {
+    return Object.fromEntries(Object.entries(groups).map(([key, values]) => [key, Object.fromEntries(values)]));
+  }
+  function history() {
+    const at = Date.now();
+    prune(at);
+    return Array.from({length:30}, (_, i) => {
+      const date = day(at - (29 - i) * 86400000);
+      const groups = daily.get(date);
+      return {date, ...serialize(groups ?? {})};
+    });
+  }
+  // Coalesce writes when several requests finish together.
+  let writing = false, dirty = false;
+  async function persist() {
+    dirty = true;
+    if (writing) return;
+    writing = true;
+    while (dirty) {
+      dirty = false;
+      try {
+        const snapshot = Object.fromEntries(Array.from(daily, ([date, groups]) => [date, serialize(groups)]));
+        await Promise.all([
+          savePrivate(file, Object.fromEntries(rows)),
+          savePrivate(historyFile, snapshot)
+        ]);
+      } catch { console.warn('用量保存失败'); }
+    }
+    writing = false;
+  }
   const limit = Number(process.env.WS_CONCURRENCY ?? 32);
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('WS_CONCURRENCY 必须为正整数');
   const queue = [];
@@ -64,6 +112,7 @@ export async function runtime(directory) {
       }
       return () => { if (queue.length) queue.shift()(); else active--; };
     },
+    history,
     status() { return {active, limit, queued: queue.length, recent, models: Object.fromEntries(rows)}; },
     record(model, status, usage, details, timing) {
       // Keep only bounded diagnostic metadata in memory, including rejected requests.
@@ -72,30 +121,41 @@ export async function runtime(directory) {
         if (recent.length > 100) recent.pop();
       }
       if (!model || status === 404 || status === 400 || (!rows.has(model) && rows.size >= 512)) return;
-      const row = rows.get(model) ?? {requests:0, errors:0, input:0, output:0, cached:0, measured:0};
-      row.requests++;
-      row.lastStatus = status;
-      row.lastAt = Date.now();
-      if (status >= 400) row.errors++;
+      const at = Date.now();
       const count = n => Number.isSafeInteger(n) && n >= 0 ? n : 0;
       // HiAgent emits both token dialects and fills the unused one with zeros.
       const input = count(usage?.input_tokens) || count(usage?.prompt_tokens) || count(usage?.input);
-      row.input += input;
       const output = count(usage?.output_tokens) || count(usage?.completion_tokens) || count(usage?.output);
-      row.output += output;
-      if (timing && status < 400) {
-        row.lastGeneration = {at: row.lastAt, kind: timing.kind,
-          tps: output && timing.ms >= 1 ? output * 1000 / timing.ms : null};
-      }
       const cached = [usage?.input_tokens_details?.cached_tokens, usage?.prompt_tokens_details?.cached_tokens,
         usage?.cache_read_input_tokens, usage?.cached, usage?.raw?.input_tokens_details?.cached_tokens,
         usage?.raw?.cache_read_input_tokens].filter(n => Number.isSafeInteger(n) && n >= 0);
-      if (cached.length && input) {
-        row.measured += input;
-        row.cached += Math.min(input, Math.max(...cached));
+      function accumulate(map, id) {
+        const row = map.get(id) ?? {requests:0, errors:0, input:0, output:0, cached:0, measured:0};
+        row.requests++;
+        row.errors += Number(status >= 400);
+        row.input += input;
+        row.output += output;
+        if (cached.length && input) {
+          row.measured += input;
+          row.cached += Math.min(input, Math.max(...cached));
+        }
+        map.set(id, row);
+        return row;
       }
-      rows.set(model, row);
-      pending = pending.then(() => savePrivate(file, Object.fromEntries(rows))).catch(() => console.warn('用量保存失败'));
+      const row = accumulate(rows, model);
+      row.lastAt = at;
+      row.lastStatus = status;
+      if (timing && status < 400) {
+        row.lastGeneration = {at, kind: timing.kind, tps: output && timing.ms >= 1 ? output * 1000 / timing.ms : null};
+      }
+      const date = day(at);
+      const groups = daily.get(date) ?? {model:new Map(), key:new Map(), endpoint:new Map()};
+      accumulate(groups.model, model);
+      accumulate(groups.key, details?.keyId ?? 'main');
+      accumulate(groups.endpoint, details?.endpoint ?? '其他');
+      daily.set(date, groups);
+      prune(at);
+      persist();
     }
   };
 }
