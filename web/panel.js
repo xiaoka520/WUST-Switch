@@ -126,7 +126,7 @@ route();
 const formats = {
   openai: {
     base: '/v1',
-    method: 'POST /chat/completions · /responses · /embeddings · /rerank · /images/generations',
+    method: 'POST /chat/completions · /responses · /embeddings · /embeddings/multimodal · /rerank · /images/generations',
     header: 'Authorization: Bearer'
   },
   anthropic: { base: '', method: 'POST /v1/messages', header: 'x-api-key' },
@@ -151,8 +151,9 @@ function choose(format) {
   get('operation').hidden = format !== 'openai' || mode === 'demo';
   const op = get('operation').hidden ? 'chat/completions' : get('operation').value;
   const type =
-    { embeddings: 'embeddings', rerank: 'reranking', 'images/generations': 'vision' }[op] ?? 'text-generation';
-  const available = catalog.filter((m) => (m.type ?? 'text-generation') === type);
+    { embeddings: 'embeddings', 'embeddings/multimodal': 'embeddings', rerank: 'reranking', 'images/generations': 'vision' }[op] ?? 'text-generation';
+  const available = catalog.filter((m) => (m.type ?? 'text-generation') === type &&
+    (op !== 'embeddings/multimodal' || m.multimodalInputs?.includes('image')));
   const select = get('sample-model');
   const previous = select.value;
   select.replaceChildren(...available.map((m) => new Option(m.id ?? m.name, m.id ?? m.name)));
@@ -162,6 +163,9 @@ function choose(format) {
   const payload = {
     responses: { model, input: '你好', stream: false },
     embeddings: { model, input: ['测试文本'] },
+    'embeddings/multimodal': { model, input: [{ type: 'image_url', image_url: {
+      url: 'https://asset.ark-doc-resources.cn/images/domain-models/tower.png'
+    } }] },
     rerank: { model, query: '武汉', documents: ['武汉位于湖北', '杭州位于浙江'] },
     'images/generations': { model, prompt: '武汉长江大桥夜景', size: '2K', response_format: 'b64_json' }
   };
@@ -350,7 +354,7 @@ function renderModels(list) {
     const efforts =
       model.reasoningEfforts?.join(' / ') || (typeof model.reasoningEnabledByDefault === 'boolean' ? '仅开关' : '—');
     const modalities =
-      { embeddings: '向量模型', reranking: '重排', vision: '图像生成' }[model.type] ??
+      { embeddings: model.multimodalInputs?.includes('image') ? '图文向量' : '文本向量', reranking: '重排', vision: '图像生成' }[model.type] ??
       model.multimodalInputs
         ?.map((input) => modalityNames[input])
         .filter(Boolean)

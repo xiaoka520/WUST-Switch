@@ -69,7 +69,7 @@ node src/cli.js admin-token
 
 保存后，新建对话发一句「你好」。收到回复就接入成功了。
 
-使用 **OpenAI Responses** 或 **Embeddings** 时，地址和密钥保持不变。聊天选文本生成模型，知识库向量化可以选 `Doubao-embedding`。重排和生图示例见[进阶指南](docs/guide.md#重排与图像生成)。
+使用 **OpenAI Responses** 或 **Embeddings** 时，地址和密钥保持不变。聊天选文本生成模型，知识库向量化可以选 `Doubao-embedding`。[图片向量和图文检索](docs/guide.md#图片向量)可选 `doubao-embedding-vision`。重排和生图示例见[进阶指南](docs/guide.md#重排与图像生成)。
 
 「密钥管理」可为每个客户端新增独立密钥。打开「用量统计」，可按密钥、模型或调用类型查看近 7、14、30 天的用量趋势，以及各模型累计用量和缓存命中率。「请求日志」保留本次启动后最近 100 次有模型 ID 的推理请求，可筛选失败记录。日志仅保存在内存中，不记录对话正文或密钥。
 

@@ -13,7 +13,7 @@ const pages = new Map([
 ]);
 const openAIModels = new Set(['/v1/models', '/openai/v1/models']);
 const openAIChat = new Set(['/v1/chat/completions', '/openai/v1/chat/completions']);
-const nativePath = /^\/(?:openai\/)?v1\/(responses|embeddings|rerank|images\/generations)$/;
+const nativePath = /^\/(?:openai\/)?v1\/(responses|embeddings(?:\/multimodal)?|rerank|images\/generations)$/;
 const loopbackHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
 const loopbackAddresses = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 

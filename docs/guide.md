@@ -117,7 +117,7 @@ Web UI 经过公网访问时，请通过保留原始 Host 的 HTTPS 反向代理
 
 | 客户端 | 推理接口 | 模型列表 | 密钥请求头 |
 | --- | --- | --- | --- |
-| OpenAI | `POST /v1/chat/completions`、`POST /v1/responses`、`POST /v1/embeddings` | `GET /v1/models` | `Authorization: Bearer <key>` |
+| OpenAI | `POST /v1/chat/completions`、`POST /v1/responses`、`POST /v1/embeddings`、`POST /v1/embeddings/multimodal` | `GET /v1/models` | `Authorization: Bearer <key>` |
 | Anthropic | `POST /v1/messages` | `GET /v1/models`，附 `anthropic-version` | `x-api-key` |
 | Gemini | `POST /v1beta/models/{model}:generateContent` 或 `streamGenerateContent?alt=sse` | `GET /v1beta/models` | `x-goog-api-key` |
 
@@ -135,7 +135,7 @@ curl http://127.0.0.1:8765/v1/responses -H "Authorization: Bearer $WS_API_KEY" \
   -d '{"model":"Doubao-Seed-2.1-pro-thinking","input":"你好","stream":true}'
 ```
 
-**Embeddings** 从 OpenAI 模型列表中选择 `type` 为 `embeddings` 的模型。支持单条文本、文本数组和 `encoding_format` 为 `float` 或 `base64` 的非流式响应。WS 从学校取得浮点向量后按需转为小端 Float32 的 Base64。学校端实测 `Doubao-embedding` 每条文本返回 2560 维。目录另有 `doubao-embedding-vision`，文本输入实测 2048 维。学校的标准向量接口拒绝了单图片对象、图片数组和图文混合输入，另测多模态向量专用路径返回 404，暂不能用它对图片做向量化。
+**Embeddings** 从 OpenAI 模型列表中选择 `type` 为 `embeddings` 的模型。支持单条文本、文本数组和 `encoding_format` 为 `float` 或 `base64` 的非流式响应。WS 从学校取得浮点向量后按需转为小端 Float32 的 Base64。学校端实测 `Doubao-embedding` 每条文本返回 2560 维。 `doubao-embedding-vision` 支持文本、图片和图文混合输入，每组返回 2048 维向量。
 
 ```sh
 curl http://127.0.0.1:8765/v1/embeddings -H "Authorization: Bearer $WS_API_KEY" \
@@ -143,7 +143,39 @@ curl http://127.0.0.1:8765/v1/embeddings -H "Authorization: Bearer $WS_API_KEY" 
   -d '{"model":"Doubao-embedding","input":["武汉","科技"],"encoding_format":"float"}'
 ```
 
-以上示例的 `WS_API_KEY` 是客户端保存的网关 API 密钥。两个端点也可使用 `/openai/v1/` 前缀。
+### 图片向量
+
+选择 `doubao-embedding-vision`。图片可以是公开的 HTTP(S) 地址，也可以是 `data:image/png;base64,...` 格式的 Data URL。请放入 `image_url.url`，直接把图片编码用作文本会被拒绝。
+
+**单图或图文融合**。下面的示例返回一条图文向量，删除 `text` 对象即可只处理图片。
+
+```sh
+curl http://127.0.0.1:8765/v1/embeddings/multimodal -H "Authorization: Bearer $WS_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model":"doubao-embedding-vision",
+    "input":[
+      {"type":"text","text":"建筑"},
+      {"type":"image_url","image_url":{"url":"https://asset.ark-doc-resources.cn/images/domain-models/tower.png"}}
+    ]
+  }'
+```
+
+这个接口兼容方舟的文本和图片单样本调用，读取 `data.embedding`。同样的请求发往 `/v1/embeddings` 时，读取 `data[0].embedding`。WS 会自动为单层对象数组补上外层数组。
+
+**批量图片**。向 `POST /v1/embeddings` 发送以下 JSON，将占位符换成各自的图片编码。每个内层数组对应一条向量，分别读取 `data[0].embedding` 和 `data[1].embedding`。如需融合成一条向量，将两个图片对象放在同一个内层数组中。
+
+```json
+{
+  "model": "doubao-embedding-vision",
+  "input": [
+    [{"type": "image_url", "image_url": {"url": "data:image/png;base64,第一张图片编码"}}],
+    [{"type": "image_url", "image_url": {"url": "data:image/png;base64,第二张图片编码"}}]
+  ]
+}
+```
+
+以上示例的 `WS_API_KEY` 是客户端保存的网关 API 密钥。这些端点也可使用 `/openai/v1/` 前缀。
 
 ### Responses 兼容性实测
 

@@ -67,6 +67,34 @@ function videoPart(input) {
   return {type: 'video_url', video_url: {url, fps}};
 }
 
+// HiAgent batches samples in the outer array and fuses parts in the inner one.
+export function embeddingInput(input, multimodal) {
+  function text(value) {
+    requireInput(typeof value === 'string' && value.trim(), '向量文本不能为空');
+    requireInput(!/^\s*data:image\//i.test(value) &&
+      !(value.length > 48 && /^\s*(?:iVBORw0KGgo|\/9j\/|R0lGOD[lh]|UklGR.{6}XRUJQ)/.test(value)),
+      '图片请使用 image_url 对象，不能直接传入图片编码');
+    return value;
+  }
+  if (!multimodal && typeof input === 'string') return text(input);
+  requireInput(Array.isArray(input) && input.length, '向量输入必须是非空数组');
+  if (!multimodal && input.every(v => typeof v === 'string')) return input.map(text);
+  const samples = input.every(object) ? [input] : input;
+  requireInput(!multimodal || samples.length === 1, '多模态接口每次仅返回一条向量，批量请使用 /v1/embeddings');
+  return samples.map(parts => {
+    requireInput(Array.isArray(parts) && parts.length, '每个向量样本须为非空内容数组');
+    return parts.map(part => {
+      if (part?.type === 'text') return {type: 'text', text: text(part.text)};
+      requireInput(part?.type === 'image_url', '向量内容仅支持 text 和 image_url');
+      const url = part.image_url?.url;
+      requireInput(remoteMedia(url) || (typeof url === 'string' &&
+        /^data:image\/(png|jpeg|webp|gif);base64,[a-z0-9+/]+={0,2}$/i.test(url) &&
+        url.slice(url.indexOf(',') + 1).length % 4 !== 1), '请提供 HTTP(S) 图片地址或 Base64 图片 Data URL');
+      return part;
+    });
+  });
+}
+
 function userContent(value, format) {
   if (!Array.isArray(value)) return textContent(value, format);
   const parts = value.map(part => {
@@ -458,7 +486,7 @@ export function modelList(format, models) {
   };
   return {object: 'list', data: models.map(model => model.type && model.type !== 'text-generation' ? {
     id: model.id, object: 'model', created: model.created ?? 0, owned_by: model.owner ?? 'hiagent',
-    type: model.type, dimensions: model.dimensions, architecture: {input_modalities: ['text'],
+    type: model.type, dimensions: model.dimensions, architecture: {input_modalities: ['text', ...(model.multimodalInputs ?? [])],
       output_modalities: [model.type === 'vision' ? 'image' : model.type]}
   } : ({
     id: model.id, object: 'model', created: model.created ?? 0, owned_by: model.owner ?? 'hiagent',

@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { HttpError } from './protocol.js';
+import { embeddingInput, HttpError } from './protocol.js';
 import { retryLimited } from './runtime.js';
 import { nativeEvents } from './tool-calls.js';
 
@@ -214,7 +214,8 @@ export class HiAgent {
         source: item.PublishSourceType,
         context: tokens?.ContextTokens || undefined,
         output: tokens?.MaxTokens?.Max || undefined,
-        multimodalInputs,
+        multimodalInputs: item.Type === 'embeddings' && /^doubao-embedding-vision(?:-\d+)?$/i.test(item.Name)
+          ? ['image'] : multimodalInputs,
         toolCall: Array.isArray(features) && features.includes('tool-call') || llm?.ToolCall?.Streaming?.Enabled === true,
         reasoningEfforts: efforts.length ? efforts : undefined,
         defaultReasoningEffort: efforts.includes(effort?.DefaultType) ? effort.DefaultType : undefined,
@@ -287,6 +288,8 @@ export class HiAgent {
   }
 
   async native(endpoint, body, signal) {
+    const multimodal = endpoint === 'embeddings/multimodal';
+    if (multimodal) endpoint = 'embeddings';
     if (!nativeTypes.has(endpoint)) throw new HttpError(404, '未知推理接口');
     const vector = endpoint === 'embeddings';
     if (typeof body?.model !== 'string' || !body.model.trim()) throw new HttpError(400, '必须指定模型');
@@ -312,11 +315,15 @@ export class HiAgent {
     if (vector && !['float', 'base64'].includes(body.encoding_format ?? 'float')) {
       throw new HttpError(400, 'encoding_format 必须为 float 或 base64');
     }
-    if (vector && !body.input.length) throw new HttpError(400, '向量输入不能为空');
+    const input = vector ? embeddingInput(body.input, multimodal) : body.input;
     const {model, options} = await this.#target(body.model, vector ? 'embeddings' : 'text-generation',
       vector ? undefined : body.max_output_tokens, signal);
     const payload = {...body, model: model.serviceId};
     if (vector) {
+      if (Array.isArray(input?.[0]) && !model.multimodalInputs?.includes('image')) {
+        throw new HttpError(400, '请选择支持图片的向量模型，如 doubao-embedding-vision');
+      }
+      payload.input = input;
       delete payload.stream;
       // Doubao-embedding returns HTTP 500 for base64. Convert float32 locally.
       payload.encoding_format = 'float';
@@ -345,6 +352,11 @@ export class HiAgent {
           item.embedding = bytes.toString('base64');
         }
       }
+    }
+    if (multimodal) {
+      if (result.data.length !== 1) throw new HttpError(502, '多模态向量返回数量异常');
+      return {id: result.id, model: body.model, created: result.created, usage: result.usage,
+        data: {object: 'embedding', embedding: result.data[0].embedding}};
     }
     delete result.HttpHeader;
     return {...result, model: body.model};
