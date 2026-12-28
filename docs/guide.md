@@ -53,6 +53,16 @@ WS 通过学校的 `/api/aigw/v1/` 原生接口推理，校外访问同时使用
 
 如需登记学校通行密钥，请登录后点「登记通行密钥」，完成学校要求的验证码。名称为 `WS` 加六位编码。网关先复用现有学校会话；需要重新认证时，优先使用与当前账号绑定的通行密钥静默登录。学校要求操作者核验或额外验证时，面板显示具体状态并允许人工继续。
 
+## 面板与统计说明
+
+- 概览每 10 秒更新。RPM 和 TPM 统计最近 60 秒完成的请求和上游报告的 Token 数。平均首 Token 延迟和输出速度取最近 100 条明细中有对应数据的样本。首 Token 从开始推理到网关收到第一段文字、思考或工具增量计算，不含排队时间。非流式或合并到达的回复可能只有全程速度。
+- 请求日志可按本机时间、密钥、模型、接口和状态筛选。客户端可用响应头 `X-Request-ID` 核对请求详情。日志保存在状态目录的 `requests.json`，默认保留 7 天，最多 5000 条。缩短保留期限将删除过期明细，设为 0 清空明细。导出包含模型、密钥标识、时间和性能数据，不含密钥值。不要将备份或导出文件公开。
+- 日统计保留 30 天，以北京时间分日，不计 400 和 404。按小时显示所选日期范围的最后一天。小时图、指定密钥筛选、近 24 小时曲线、请求分布、性能和错误分析依赖保留的明细。P95、P99 取对应分位的总耗时。关闭明细不影响按日或累计用量。旧版密钥累计数据从升级时可用的日统计开始补录。
+- 轮换会保留密钥标识、名称、暂停状态和用量，立即停用旧值。附加密钥的新值只展示一次。已发出的推理不会因暂停或轮换而中断。
+- 学校会话页显示本次启动以来的续期结果。手动续期沿用原有认证流程，有待完成的认证或距离上次尝试不足 30 秒时不会重复发起。
+- 网关设置写入状态目录的 `settings.json`，保存后新请求生效。未覆盖的选项仍读取环境变量。别名须指向原始模型 ID。检查更新时网关访问 GitHub 公开 Release 接口，缓存一小时，不会自动安装。
+- API 接入页生成配置片段或表单填写说明。仅使用占位符，复制后在客户端配置实际网关密钥，不要覆盖原有配置文件。
+
 ## 环境变量
 
 | 环境变量 | 用途 |
@@ -66,7 +76,7 @@ WS 通过学校的 `/api/aigw/v1/` 原生接口推理，校外访问同时使用
 | `WS_CREDENTIAL_KEY_FILE` | 凭据主密钥文件，标准 Base64 编码的 32 字节随机密钥。省略时自动生成，需与状态数据分别保存 |
 | `WS_MAX_BODY_MIB` | 单次模型请求大小上限，默认 256 MiB，可设置为 1 至 256 的整数。管理接口仍为 8 MiB |
 | `WS_AUTO_MODEL_KEYS=0` | 关闭个人空间的按需创建功能，默认开启 |
-| `WS_CONCURRENCY` | 同时处理的推理请求数，默认 32。最多等待 32 个请求，超出返回 429 |
+| `WS_CONCURRENCY` | 同时处理的推理请求数，默认 32。默认最多等待 32 个请求，超出返回 429 |
 | `WS_MODEL_ALIASES` | 模型别名 JSON，例如 `{"doubao":"Doubao-Seed-2.1-pro-thinking"}`。别名与原模型使用相同的学校密钥 |
 | `WS_WORKSPACE_ID` | 自动发现失败时指定 HiAgent 工作空间 ID |
 
@@ -177,11 +187,24 @@ curl http://127.0.0.1:8765/v1/embeddings/multimodal -H "Authorization: Bearer $W
 
 以上示例的 `WS_API_KEY` 是客户端保存的网关 API 密钥。这些端点也可使用 `/openai/v1/` 前缀。
 
+### 视频向量
+
+`doubao-embedding-vision` 同样接受 `video_url`。实测 MP4 返回 2048 维向量。可在 `/v1/embeddings/multimodal` 使用下列格式，或按上文双层数组规则批量发送到 `/v1/embeddings`。
+
+```json
+{
+  "model": "doubao-embedding-vision",
+  "input": [{"type":"video_url","video_url":{"url":"data:video/mp4;base64,替换为视频编码","fps":1}}]
+}
+```
+
 ### Responses 兼容性实测
 
 2026-12-18，个人空间列出的七款文本生成模型均按要求返回了指定函数名和参数。DeepSeek V4 Pro 与 V4.1 Flash 还通过了多轮验证，模型准确复述了通过 `function_call_output` 回传的随机码。
 
 同一空间下，DeepSeek V4.1 Flash、豆包 Seed 2.1 Lite 和 Pro Thinking 强制使用 `web_search` 时都提示上游账号未开通搜索。使用客户端自己的搜索工具不依赖这一项权限。仅有 `web_fetch` 的客户端可以读取已知地址，不等于具备网页搜索能力。
+
+2026-12-28 复测七款对话模型，当前账号均无法使用原生搜索或显式前缀缓存。DeepSeek V4.1 Flash 在相同长前缀的第二次请求中自动命中 2816 个输入 Token。自动缓存由学校上游决定，无需开启 `store`。
 
 ### 重排与图像生成
 
@@ -197,13 +220,28 @@ curl http://127.0.0.1:8765/v1/images/generations -H "Authorization: Bearer $WS_A
   -d '{"model":"Doubao-Seedream-5.0-lite","prompt":"白桌上的蓝色杯子","size":"2K","n":1}'
 ```
 
+### 图片编辑
+
+Seedream 5.0 Pro 和 Lite 都通过了单图和双图实测。WS 把 `POST /v1/images/edits` 转成学校生图接口的参考图参数。编辑会重绘画面，不能保证文字、车牌和纹理完全保留。暂不支持局部蒙版 `mask`。
+
+```sh
+curl http://127.0.0.1:8765/v1/images/edits \
+  -H "Authorization: Bearer $WS_API_KEY" \
+  -F 'model=Doubao-Seedream-5.0-lite' \
+  -F 'image[]=@lake.jpg' -F 'image[]=@dog.jpg' \
+  -F 'prompt=把第二张照片的小狗放在第一张湖景的左下角' \
+  -F 'size=2K' -F 'response_format=b64_json'
+```
+
+单图用 `-F 'image=@photo.jpg'`。JSON 请求也可用 `image` 传图片地址、图片 Data URL 或它们的数组，或用 `images: [{"image_url":"..."}]`。文件上传支持 JPEG、PNG、WebP，整个表单沿用网关请求体限制。
+
 ### 文档和 Token 估算
 
 支持 OpenAI 的 `file.file_data`、Responses 的 `input_file.file_data`、Anthropic 的 `document.source` 和 Gemini 的 `inlineData`。将文本文件或 PDF 以 Base64 放入消息，单个文档最多 24 MiB。PDF 在本地提取文字，最多 500 页，不包含图片、排版或 OCR。扫描件建议转成图片。
 
 `POST /v1/messages/count_tokens`、`POST /v1beta/models/{model}:countTokens` 和 `POST /v1/responses/input_tokens` 使用本地 o200k_base 估算文本，不包含真实视觉成本。响应头 `X-WS-Token-Estimate` 标明算法，实际用量以模型服务为准。
 
-网关等待 HiAgent 推理响应和后续数据的空闲上限为 120 秒。每次收到上游数据后重新开始计时。
+网关等待 HiAgent 推理响应和后续数据的空闲上限默认为 120 秒。每次收到上游数据后重新开始计时。
 
 WS 将系统提示、多轮对话、工具定义、调用 ID 和工具结果按结构化消息发送到学校模型网关。客户端保存历史。网关不再创建体验中心会话，也不会把正文中的 XML 转成工具调用。旧版本留下的 `WUSTSwitch` 同名会话可用 `node src/cli.js cleanup-history` 预览，添加 `--apply` 会删除所有匹配的会话，包括手工创建的同名会话。
 
@@ -223,7 +261,7 @@ WS 将系统提示、多轮对话、工具定义、调用 ID 和工具结果按�
 | 音视频输入 | OpenAI 使用 `input_audio`（Base64 WAV、MP3）和 `video_url`（HTTP(S) 地址或 MP4、WebM 数据 URL）。Gemini 使用 `inlineData` 传音视频，远程视频可用 `fileData`。 |
 | 用量 | OpenAI 流式请求设置 `stream_options.include_usage=true`。WS 保留学校返回的缓存、推理等用量明细。缺少明细时无法判断实际命中率。 |
 
-**选模型时可参考 2026-12-18 的实测。** 豆包 Seed 2.1 Lite 正确转写了短 WAV 和 MP3 语音，并识别了两段顺序相反的 MP4 色块视频。Seed 2.1 Pro 能识别视频，但相同短语音返回 400。DeepSeek V4.1 Flash 在 Harness 里读图和读取文本成功，视频请求虽然返回 200，却未稳定识别颜色顺序。学校登记的输入类型不保证特定格式或任务的效果。
+**选模型时可参考 2026-12-18 的实测。** 豆包 Seed 2.1 Lite 正确转写了短 WAV 和 MP3 语音，并识别了两段顺序相反的 MP4 色块视频。Seed 2.1 Pro 能识别视频，但相同短语音返回 400。DeepSeek V4.1 Flash 在 Harness 里读图和读取文本成功，视频请求虽然返回 200，却未稳定识别颜色顺序。学校登记的输入类型不保证特定格式或任务的效果。2026-12-28 复测 Seed 2.1 Pro 和 Pro Thinking 均拒绝 WAV，模型列表已去掉这两款的音频标记。两者均正确识别两段反向视频，Lite 有一次多报黑色，DeepSeek Flash 两次均未正确识别。
 
 Gemini 请求中的每个媒体片段可按以下格式填写，`data` 只放 Base64 内容，不加 data URL 前缀。
 
@@ -235,7 +273,7 @@ OpenAI 普通流式工具请求按分片返回参数。请等到收到 `finish_r
 
 Chat Completions 可透传 n、logprobs 和 top_logprobs，暂不与函数工具混用。实测 DeepSeek V4.1 Flash、豆包 Seed 2.1 Lite 和豆包 1.5 Pro 32K 都能返回 logprobs，但 n=2 仍只返回一个结果。豆包 Seed 2.1 Pro Thinking 启用 logprobs 返回 400。
 
-学校明确返回 429 且尚未开始输出时，WS 最多重试两次。额度不足或建议等待超过 15 秒会直接返回。收到 429 时，优先按响应头 `Retry-After` 等待。WS 只在学校返回可识别的信息时提示并发、请求频率、Token 频率或额度限制。
+学校明确返回 429 且尚未开始输出时，WS 默认最多重试两次。额度不足或建议等待超过 15 秒会直接返回。收到 429 时，优先按响应头 `Retry-After` 等待。WS 只在学校返回可识别的信息时提示并发、请求频率、Token 频率或额度限制。
 
 OpenAI 格式的模型列表提供 `supported_reasoning_efforts`、`default_reasoning_effort` 和 `reasoning_enabled_by_default` 扩展字段。客户端可以用 `supported_reasoning_efforts` 生成等级选项，再通过聊天请求里的 `reasoning_effort` 提交选择。字段缺失表示 HiAgent 目录未提供该项。支持等级的模型也会通过 `supported_parameters` 声明 `reasoning_effort`，供 Chatbox 等客户端识别推理能力。
 

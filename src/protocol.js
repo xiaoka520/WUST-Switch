@@ -71,9 +71,9 @@ function videoPart(input) {
 export function embeddingInput(input, multimodal) {
   function text(value) {
     requireInput(typeof value === 'string' && value.trim(), '向量文本不能为空');
-    requireInput(!/^\s*data:image\//i.test(value) &&
+    requireInput(!/^\s*data:(?:image|video)\//i.test(value) &&
       !(value.length > 48 && /^\s*(?:iVBORw0KGgo|\/9j\/|R0lGOD[lh]|UklGR.{6}XRUJQ)/.test(value)),
-      '图片请使用 image_url 对象，不能直接传入图片编码');
+      '图片或视频请使用 image_url 或 video_url 对象，不能直接传入图片编码');
     return value;
   }
   if (!multimodal && typeof input === 'string') return text(input);
@@ -85,7 +85,8 @@ export function embeddingInput(input, multimodal) {
     requireInput(Array.isArray(parts) && parts.length, '每个向量样本须为非空内容数组');
     return parts.map(part => {
       if (part?.type === 'text') return {type: 'text', text: text(part.text)};
-      requireInput(part?.type === 'image_url', '向量内容仅支持 text 和 image_url');
+      if (part?.type === 'video_url') return videoPart(part.video_url);
+      requireInput(part?.type === 'image_url', '向量内容仅支持 text、image_url 和 video_url');
       const url = part.image_url?.url;
       requireInput(remoteMedia(url) || (typeof url === 'string' &&
         /^data:image\/(png|jpeg|webp|gif);base64,[a-z0-9+/]+={0,2}$/i.test(url) &&
@@ -93,6 +94,23 @@ export function embeddingInput(input, multimodal) {
       return part;
     });
   });
+}
+
+export function imageEdit(body) {
+  fields(body, ['model','prompt','image','images','n','size','response_format','watermark','stream','user'], '图片编辑');
+  requireInput(body.image == null || body.images == null, 'image 和 images 只能提供一个');
+  const source = body.image ?? body.images;
+  const images = (Array.isArray(source) ? source : [source]).map(item => {
+    const url = typeof item === 'string' ? item : item?.image_url;
+    requireInput(remoteMedia(url) || (typeof url === 'string' &&
+      /^data:image\/(png|jpeg|webp);base64,[a-z0-9+/]+={0,2}$/i.test(url)), '请提供参考图文件、HTTP(S) 地址或图片 Data URL');
+    return url;
+  });
+  requireInput(images.length, '图片编辑至少需要一张参考图');
+  requireInput(body.n == null || Number.isSafeInteger(body.n) && body.n > 0, 'n 必须为正整数');
+  requireInput(body.watermark == null || typeof body.watermark === 'boolean', 'watermark 必须为布尔值');
+  const {images: _, ...payload} = body;
+  return {...payload, image: images.length === 1 ? images[0] : images};
 }
 
 function userContent(value, format) {

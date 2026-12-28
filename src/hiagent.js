@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { embeddingInput, HttpError } from './protocol.js';
+import { embeddingInput, imageEdit, HttpError } from './protocol.js';
 import { retryLimited } from './runtime.js';
 import { nativeEvents } from './tool-calls.js';
 
@@ -39,8 +39,8 @@ function responseInput(input) {
   return result;
 }
 
-function aliases() {
-  const entries = JSON.parse(process.env.WS_MODEL_ALIASES || '{}');
+function aliases(configured) {
+  const entries = configured ?? JSON.parse(process.env.WS_MODEL_ALIASES || '{}');
   if (!entries || typeof entries !== 'object' || Array.isArray(entries) ||
     Object.entries(entries).some(([key,value]) => !/^[a-z0-9_.-]+$/i.test(key) || typeof value !== 'string')) {
     throw new Error('WS_MODEL_ALIASES 必须是别名到模型 ID 的 JSON 对象');
@@ -200,9 +200,17 @@ export class HiAgent {
         typeof value === 'string' && /^[a-z][a-z0-9_-]{0,23}$/.test(value)))] : [];
       const defaultSwitch = llm?.Reasoning?.Switch?.DefaultType;
       const features = llm?.API?.Chat?.Features;
-      const multimodalInputs = Array.isArray(features) ? [
+      let multimodalInputs = Array.isArray(features) ? [
         ['vision', 'image'], ['vision-video', 'video'], ['audio', 'audio']
       ].filter(([feature]) => features.includes(feature)).map(([, input]) => input) : undefined;
+      // The campus catalog omits media on non-chat models and overstates Pro audio support.
+      if (item.Type === 'embeddings' && /^doubao-embedding-vision(?:-\d+)?$/i.test(item.Name)) {
+        multimodalInputs = ['image', 'video'];
+      } else if (item.Type === 'vision' && /^Doubao-Seedream-5\.0-(pro|lite)$/i.test(item.Name)) {
+        multimodalInputs = ['image'];
+      } else if (/^Doubao-Seed-2\.1-pro(-thinking)?$/i.test(item.Name)) {
+        multimodalInputs = multimodalInputs?.filter(value => value !== 'audio');
+      }
       return {
         id: names.get(item.Name) === 1 && /^[\w.-]+$/.test(item.Name) ? item.Name : item.ID,
         name: item.Name,
@@ -214,15 +222,15 @@ export class HiAgent {
         source: item.PublishSourceType,
         context: tokens?.ContextTokens || undefined,
         output: tokens?.MaxTokens?.Max || undefined,
-        multimodalInputs: item.Type === 'embeddings' && /^doubao-embedding-vision(?:-\d+)?$/i.test(item.Name)
-          ? ['image'] : multimodalInputs,
+        multimodalInputs,
+        structuredOutput: Array.isArray(features) && features.some(v=>['json-schema','json-object','structured-output'].includes(v)),
         toolCall: Array.isArray(features) && features.includes('tool-call') || llm?.ToolCall?.Streaming?.Enabled === true,
         reasoningEfforts: efforts.length ? efforts : undefined,
         defaultReasoningEffort: efforts.includes(effort?.DefaultType) ? effort.DefaultType : undefined,
         reasoningEnabledByDefault: ['enabled', 'disabled'].includes(defaultSwitch) ? defaultSwitch === 'enabled' : undefined
       };
     });
-    for (const [name,id] of aliases()) {
+    for (const [name,id] of aliases(this.session.settings?.aliases)) {
       const target = this.catalog.find(m => m.id === id || m.serviceId === id);
       if (target && !this.catalog.some(m => m.id === name || m.serviceId === name)) {
         this.catalog.push({...target, id:name, name, aliasOf:target.id});
@@ -253,7 +261,7 @@ export class HiAgent {
       if (!WorkspaceID.startsWith('personal-')) {
         throw new HttpError(503, '该模型缺少 WS- 专用密钥，仅个人空间支持自动创建');
       }
-      if ((process.env.WS_AUTO_MODEL_KEYS || '1') !== '1') {
+      if (!(this.session.settings?.autoKeys ?? ((process.env.WS_AUTO_MODEL_KEYS || '1') === '1'))) {
         throw new HttpError(503, '该模型缺少 WS- 专用密钥，设置 WS_AUTO_MODEL_KEYS=1 可恢复自动创建');
       }
       ({ID} = await this.#rpc('CreateModelKey', {WorkspaceID, Name: name, ModelIDs: [serviceId]}));
@@ -288,6 +296,10 @@ export class HiAgent {
   }
 
   async native(endpoint, body, signal) {
+    if (endpoint === 'images/edits') {
+      body = imageEdit(body);
+      endpoint = 'images/generations';
+    }
     const multimodal = endpoint === 'embeddings/multimodal';
     if (multimodal) endpoint = 'embeddings';
     if (!nativeTypes.has(endpoint)) throw new HttpError(404, '未知推理接口');
@@ -302,7 +314,7 @@ export class HiAgent {
       const {model, options} = await this.#target(body.model, nativeTypes.get(endpoint), undefined, signal);
       const payload = {...body, model:model.serviceId};
       delete payload.stream;
-      if (!rank) payload.watermark ??= false;
+      if (!rank) payload.watermark ??= this.session.settings?.watermark ?? false;
       const result = await this.#infer(endpoint, payload, options);
       if (!Array.isArray(rank ? result?.results : result?.data)) throw new HttpError(502, 'HiAgent 未返回结果');
       return {model:body.model, id:result.id, created:result.created, usage:result.usage,
@@ -321,7 +333,7 @@ export class HiAgent {
     const payload = {...body, model: model.serviceId};
     if (vector) {
       if (Array.isArray(input?.[0]) && !model.multimodalInputs?.includes('image')) {
-        throw new HttpError(400, '请选择支持图片的向量模型，如 doubao-embedding-vision');
+        throw new HttpError(400, '请选择支持多模态的向量模型，如 doubao-embedding-vision');
       }
       payload.input = input;
       delete payload.stream;

@@ -1,3 +1,6 @@
+import {numbers,average,unit,beijing,liveStats,analytics,buckets} from './insights.js';
+let logs = [], filtered = [], keyNames = new Map(), logPage = 0;
+let retention = 7;
 const get = (id) => document.getElementById(id);
 const base = location.origin;
 get('address').textContent = base;
@@ -103,6 +106,7 @@ document.addEventListener('keydown', (event) => {
 });
 function route() {
   menu(false);
+  get("drawer").close();
   feedback();
   const links = [...document.querySelectorAll('nav a')];
   const current = links.find((link) => link.hash === location.hash) ?? links[0];
@@ -117,7 +121,7 @@ function route() {
     for (const id of ['school-secret', 'registration-code', 'mfa-code', 'otp-secret', 'otp-code']) get(id).value = '';
   }
   if (current.hash === '#key' && !get('app').hidden) void showKeys().catch((e) => feedback(e.message, true));
-  if (current.hash === '#chart' && !get('app').hidden && !loading) void showUsage().catch((e) => feedback(e.message, true));
+  if (['#chart','#log','#box','#home'].includes(current.hash) && !get('app').hidden && !loading) void showUsage().catch((e) => feedback(e.message, true));
   window.scrollTo(0, 0);
 }
 window.addEventListener('hashchange', route);
@@ -126,7 +130,7 @@ route();
 const formats = {
   openai: {
     base: '/v1',
-    method: 'POST /chat/completions · /responses · /embeddings · /embeddings/multimodal · /rerank · /images/generations',
+    method: 'POST /chat/completions · /responses · /embeddings · /embeddings/multimodal · /rerank · /images/generations · /images/edits',
     header: 'Authorization: Bearer'
   },
   anthropic: { base: '', method: 'POST /v1/messages', header: 'x-api-key' },
@@ -151,9 +155,9 @@ function choose(format) {
   get('operation').hidden = format !== 'openai' || mode === 'demo';
   const op = get('operation').hidden ? 'chat/completions' : get('operation').value;
   const type =
-    { embeddings: 'embeddings', 'embeddings/multimodal': 'embeddings', rerank: 'reranking', 'images/generations': 'vision' }[op] ?? 'text-generation';
+    { embeddings: 'embeddings', 'embeddings/multimodal': 'embeddings', rerank: 'reranking', 'images/generations': 'vision', 'images/edits': 'vision' }[op] ?? 'text-generation';
   const available = catalog.filter((m) => (m.type ?? 'text-generation') === type &&
-    (op !== 'embeddings/multimodal' || m.multimodalInputs?.includes('image')));
+    (!['embeddings/multimodal','images/edits'].includes(op) || m.multimodalInputs?.includes('image')));
   const select = get('sample-model');
   const previous = select.value;
   select.replaceChildren(...available.map((m) => new Option(m.id ?? m.name, m.id ?? m.name)));
@@ -167,6 +171,8 @@ function choose(format) {
       url: 'https://asset.ark-doc-resources.cn/images/domain-models/tower.png'
     } }] },
     rerank: { model, query: '武汉', documents: ['武汉位于湖北', '杭州位于浙江'] },
+    'images/edits': { model, prompt: '将天空改成日落时分，保留原有建筑', size: '2K',
+      image: 'https://asset.ark-doc-resources.cn/images/domain-models/tower.png', response_format: 'b64_json' },
     'images/generations': { model, prompt: '武汉长江大桥夜景', size: '2K', response_format: 'b64_json' }
   };
   const messages = [{ role: 'user', content: '你好' }];
@@ -273,7 +279,8 @@ function setStatus(result) {
   const layers = Object.entries(result.layers ?? {}).map(
     ([key, value]) => layerNames[key] + ' ' + (layerStates[value] ?? value)
   );
-  get('auth-detail').textContent = [result.identity?.account, ...layers, result.lastError?.message]
+  updateSession(result);
+  get('auth-detail').textContent = [...layers, result.lastError?.message]
     .filter(Boolean)
     .join(' · ');
   if (!result.authPending) showForm();
@@ -320,9 +327,12 @@ async function call(path, body) {
 }
 
 const number = new Intl.NumberFormat('zh-CN');
-const modalityNames = { image: '图片', video: '视频', audio: '音频' };
+
 function renderModels(list) {
   catalog = list;
+  options('client-model','选择模型',list.filter(m=>!m.type||m.type==='text-generation').map(m=>m.id));
+  if (!get('client-model').value && get('client-model').options.length>1) get('client-model').selectedIndex=1;
+  clientTemplate();
   metric(
     'available',
     ready ? number.format(list.length) : '—',
@@ -342,10 +352,13 @@ function renderModels(list) {
       (!category ||
         (m.type ?? 'text-generation') === category ||
         m.multimodalInputs?.includes(category) ||
+        (category === 'tools' && m.toolCall) ||
+        (category === 'edit' && m.type==='vision' && m.multimodalInputs?.includes('image')) ||
+        (category === 'multi' && m.type==='embeddings' && m.multimodalInputs?.length) ||
         (category === 'thinking' && (m.reasoningEfforts?.length || typeof m.reasoningEnabledByDefault === 'boolean')))
   );
   get('catalog-info').textContent = list.length + ' / ' + catalog.length + ' 个模型 · 上下文和最大输出单位为 Token';
-  get('catalog-note').hidden = !list.some((model) => model.multimodalInputs?.length);
+  get('catalog-note').hidden = !list.length;
   const rows = get('models');
   rows.replaceChildren();
   if (!list.length) empty(rows, ready ? '没有匹配的模型' : '登录学校后读取模型');
@@ -353,13 +366,7 @@ function renderModels(list) {
     const row = rows.insertRow();
     const efforts =
       model.reasoningEfforts?.join(' / ') || (typeof model.reasoningEnabledByDefault === 'boolean' ? '仅开关' : '—');
-    const modalities =
-      { embeddings: model.multimodalInputs?.includes('image') ? '图文向量' : '文本向量', reranking: '重排', vision: '图像生成' }[model.type] ??
-      model.multimodalInputs
-        ?.map((input) => modalityNames[input])
-        .filter(Boolean)
-        .join('、');
-    for (const value of [model.id ?? model.name, efforts, modalities || '纯文本', model.context, model.output]) {
+    for (const value of [model.id ?? model.name, efforts, '', model.context, model.output]) {
       row.insertCell().textContent = value == null ? '—' : typeof value === 'number' ? number.format(value) : value;
     }
     const button = document.createElement('button');
@@ -367,7 +374,8 @@ function renderModels(list) {
     button.title = '复制模型 ID';
     button.append(icon('copy'));
     button.onclick = () => copy(model.id ?? model.name, button);
-    row.cells[0].append(button);
+    row.cells[0].replaceChildren(actionButton(model.id ?? model.name,()=>modelDetails(model)),button);
+    row.cells[2].replaceChildren(...capabilities(model).filter(c=>c[1]).map(chip));
   }
 }
 
@@ -685,6 +693,7 @@ get('generate-key').addEventListener('click', () =>
     get('secret-value').value = result.key;
     get('key-output').hidden = false;
     get('generate-key').textContent = '查看密钥';
+    await showKeys();
     feedback('网关 API 密钥可用于三种协议。');
   })
 );
@@ -744,7 +753,16 @@ function speedText(sample) {
   return number.format(Number(sample.tps.toFixed(1))) + ' tok/s' + (sample.kind === 'overall' ? ' · 全程' : '');
 }
 async function showUsage() {
-  const usage = await call('/admin/usage');
+  const [usage, details] = await Promise.all([call('/admin/usage'), call('/admin/logs?after='+encodeURIComponent(logs[0]?.requestId??''))]);
+  logs = details.append ? [...details.items,...logs].slice(0,details.count) : details.items;
+  retention = details.retention;
+  keyNames = new Map(details.keys.map(k=>[k.id,k.name]));
+  const ids = [...new Set([...keyNames.keys(),...logs.map(r=>r.keyId)])];
+  options('log-model','全部模型',logs.map(r=>r.model));
+  options('log-endpoint','全部接口',logs.map(r=>r.endpoint));
+  options('log-key','全部密钥',ids,keyLabel);
+  options('focus-key','全部密钥',ids,keyLabel);
+  liveStats(usage,logs,retention);
   statistics(usage);
   get('usage').hidden = false;
   get('queue').textContent = '运行中 ' + usage.active + ' / ' + usage.limit + ' · 排队 ' + usage.queued;
@@ -770,25 +788,48 @@ async function showKeys() {
   const keys = await call('/admin/keys');
   const list = get('key-list');
   list.replaceChildren();
-  for (const { name, id } of keys) {
-    if (id === 'main') continue;
+  get('main-key').hidden = keys.some(k=>k.id==='main');
+  for (const k of keys) {
     const row = list.insertRow();
-    row.insertCell().textContent = name;
-    row.insertCell().textContent = id;
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'secondary';
-    button.textContent = '撤销';
-    button.onclick = () => {
-      if (!confirm('撤销密钥「' + name + '」？使用它的客户端将无法继续请求。')) return;
-      void run(async () => {
-        await call('/admin/keys', { revoke: id });
-        clearKey();
-        await showKeys();
-      });
-    };
-    row.insertCell().append(button);
+    row.insertCell().append(element('strong',k.name),element('small',k.id));
+    row.insertCell().textContent = k.paused ? '已暂停' : '启用中';
+    row.insertCell().textContent = stamp(k.created);
+    row.insertCell().textContent = stamp(k.lastAt);
+    row.insertCell().append(actionButton(number.format(k.requests??0)+' / '+compact.format(k.tokens??0),async()=>{
+      await showUsage();
+      get('focus-key').value = k.id;
+      get('dimension').value = 'model';
+      location.hash='chart';
+    }));
+    const cell = row.insertCell();
+    const op = (label,action)=>actionButton(label,()=>changeKey(k,action),'secondary');
+    if(k.id==='main') cell.append(actionButton('查看',()=>get('generate-key').click(),'secondary'));
+    cell.append(op('改名','rename'),op(k.paused?'恢复':'暂停',k.paused?'resume':'pause'),op('轮换','rotate'));
+    if(k.id!=='main') {
+      const revoke=op('撤销','revoke');
+      revoke.classList.add('danger');
+      cell.append(revoke);
+    }
   }
+}
+function changeKey(k,action) {
+  const name = action==='rename' ? prompt('输入新名称',k.name)?.trim() : undefined;
+  if(action==='rename' && !name) return;
+  if(['rotate','revoke','pause'].includes(action) &&
+      !confirm('确认'+({rotate:'轮换',revoke:'撤销',pause:'暂停'})[action]+'「'+k.name+'」？原密钥将立即无法调用。'+
+      (action==='rotate'?'请复制新值并更新所有客户端。':''))) return;
+  void run(async()=>{
+    const result = await call('/admin/keys',action==='revoke'?{revoke:k.id}:{id:k.id,name,action});
+    clearKey();
+    if(result.key) {
+      location.hash='key';
+      get('key-label').textContent = k.name+' · 新密钥，请立即复制';
+      get('secret-value').value = result.key;
+      get('key-output').hidden=false;
+    }
+    await showKeys();
+    feedback('密钥已更新');
+  });
 }
 get('new-key').onsubmit = (event) => {
   event.preventDefault();
@@ -815,7 +856,7 @@ async function loadPanel() {
   get('admin-form').hidden = true;
   get('school-controls').hidden = false;
   setStatus(status);
-  await showUsage();
+  await Promise.all([showUsage(),loadSettings()]);
   renderModels(ready ? (await call('/admin/models')).models : []);
 }
 get('admin-form').addEventListener('submit', (event) => {
@@ -945,15 +986,15 @@ function renderLog() {
   for (const id of ['latest', 'history']) {
     const table = get(id);
     table.replaceChildren();
-    const entries =
-      id === 'latest'
-        ? recent.slice(0, 5)
-        : recent.filter((r) => !filter || (r.status >= 400 ? 'failed' : 'ok') === filter);
+    const entries = id === 'latest' ? recent.slice(0,5) : logEntries(filter);
     for (const r of entries) {
       const row = table.insertRow();
+      row.tabIndex = 0;
+      row.onclick = ()=>requestDetails(r);
+      row.onkeydown = e=>{ if(e.key==='Enter') row.click(); };
       const time = new Date(r.at);
       const duration = r.duration < 1000 ? r.duration + ' ms' : (r.duration / 1000).toFixed(1) + ' s';
-      const reason = r.reason === 'stream_ended' ? '上游流提前结束' : (diagnoses[r.status] ?? '—');
+      const reason = r.reason === 'stream_ended' ? '上游流提前结束' : r.reason ?? (diagnoses[r.status] ?? '—');
       const fields =
         id === 'latest'
           ? [r.model, r.status, duration, time.toTimeString().slice(0, 8)]
@@ -969,10 +1010,14 @@ function renderLog() {
         } else cell.textContent = value;
       }
     }
-    if (!entries.length) empty(table, recent.length ? '没有符合条件的请求' : '本次启动后暂无请求');
+    if (!entries.length) empty(table, recent.length ? '没有符合条件的请求' : '暂无请求明细');
   }
 }
-get('filter').onchange = renderLog;
+for (const id of ['filter','since','until','log-model','log-key','log-endpoint']) {
+  get(id).onchange = ()=>{logPage=0;renderLog();};
+}
+get('back').onclick=()=>{ logPage--;renderLog(); };
+get('more').onclick=()=>{ logPage++;renderLog(); };
 get('search').oninput = get('category').onchange = () => renderModels(catalog);
 get('copy-base').onclick = () => copy(get('base-url').textContent, get('copy-base'));
 get('copy-example').onclick = () => copy(get('example').textContent, get('copy-example'), '复制命令');
@@ -1051,15 +1096,40 @@ for (const [id, label] of Object.entries(measures)) {
   button.dataset.measure = id;
   get('trend-metrics').append(button);
 }
-get('period').onchange = get('dimension').onchange = () => renderTrend();
+for(const id of ['period','dimension','from-day','to-day','granularity','focus-key']) get(id).onchange=()=>renderTrend();
 
 function renderTrend(data = trend) {
   if (!data) return;
   trend = data;
-  const days = data.days.slice(-Number(get('period').value));
+  const period=get('period').value;
+  const all=data.days;
+  get('date-range').hidden=period!=='custom';
+  for(const id of ['from-day','to-day']) {
+    const el=get(id);
+    el.min=all[0].date; el.max=all.at(-1).date;
+    if(!el.value) el.value=id==='from-day'?all.at(-7).date:el.max;
+  }
+  let days=period==='today'?all.slice(-1):period==='yesterday'?all.slice(-2,-1):
+    period==='custom'?all.filter(d=>d.date>=get('from-day').value&&d.date<=get('to-day').value):all.slice(-Number(period));
+  if (!days.length) {
+    get('to-day').value=get('from-day').value=all.at(-1).date;
+    days=all.slice(-1);
+    feedback('日期无效，已切换为今天',true);
+  }
+  const hourly=get('granularity').value==='hour';
+  if(hourly && days.length>1) {
+    days=days.slice(-1);
+  }
+  const dates=hourly?Array.from({length:24},(_,i)=>days[0].date+' '+String(i).padStart(2,'0')):days.map(d=>d.date);
+  const key=get('focus-key').value;
+  const items=logs.filter(r=>(!key||r.keyId===key)&&beijing(r.at).slice(0,10)>=days[0].date&&beijing(r.at).slice(0,10)<=days.at(-1).date);
+  analytics(items,dates,hourly);
+  if(hourly||key) days=buckets(items,dates,hourly);
+  get('scope-note').textContent=(hourly?'按小时显示所选范围最后一天 · '+dates[0].slice(0,10)+' · ':'')+
+    (hourly||key?'基于已保留明细，最多 '+retention+' 天 / 5000 条':'北京时间 · 按日累计，不受明细清理影响');
   const dimension = get('dimension').value;
   const names = new Map(data.keys.map(k => [k.id, k.name]));
-  const label = id => dimension !== 'key' ? id : id === 'main' ? '默认密钥' :
+  const label = id => dimension !== 'key' ? id : id === 'main' ? names.get(id) ?? '默认密钥' :
     (names.get(id) ?? '已撤销') + ' · ' + id.slice(-6);
   const sums = new Map();
   const total = {};
@@ -1121,8 +1191,8 @@ function drawBars(points, series, emptyText) {
   legend.replaceChildren();
   tip.hidden = true;
   get('scale').replaceChildren(...(top ? [top, top / 2, 0].map(n => element('span', compact.format(n))) : []));
-  get('dates').replaceChildren(...[0, 1, 2, 3].map(i =>
-    element('span', points[Math.round(i * (points.length - 1) / 3)].date.slice(5).replace('-', '/'))));
+  get('dates').replaceChildren(...Array.from({length:Math.min(4,points.length)},(_,i) =>
+    element('span', points[Math.round(i * (points.length - 1) / Math.max(1,Math.min(3,points.length-1)))].date.slice(5).replace('-', '/'))));
   if (!max) {
     bars.append(element('span', emptyText));
     return;
@@ -1167,3 +1237,200 @@ function drawBars(points, series, emptyText) {
     bars.append(bar);
   });
 }
+
+function stamp(at) {
+  return at ? new Date(at).toLocaleString('zh-CN',{hour12:false}) : '—';
+}
+function keyLabel(id) {
+  return (keyNames.get(id)??'已撤销')+' · '+id.slice(-6);
+}
+function options(id,title,values,label=x=>x) {
+  const el=get(id), previous=el.value;
+  const list=[...new Set(values.filter(Boolean))];
+  el.replaceChildren(new Option(title,''),...list.map(v=>new Option(label(v),v)));
+  if(list.includes(previous)) el.value=previous;
+}
+function actionButton(text,onclick,className='link-button') {
+  const b=element('button',text);
+  b.type='button';
+  b.className=className;
+  b.onclick=onclick;
+  return b;
+}
+function drawer(title,pairs) {
+  get('drawer-title').textContent=title;
+  const body=get('drawer-content');
+  body.replaceChildren();
+  for(const [key,value] of Object.entries(pairs)) {
+    const row=element('div',key);
+    row.className='label-row';
+    row.append(element('strong',value??'—'));
+    body.append(row);
+  }
+  get('drawer').showModal();
+  return body;
+}
+get('close-drawer').onclick=()=>get('drawer').close();
+function logEntries(filter) {
+  const start=Date.parse(get('since').value), end=Date.parse(get('until').value);
+  filtered=logs.filter(r=>(!filter||(r.status>=400?'failed':'ok')===filter) &&
+    (!Number.isFinite(start)||r.at>=start) && (!Number.isFinite(end)||r.at<end+60000) &&
+    [['log-key','keyId'],['log-model','model'],['log-endpoint','endpoint']].every(([id,k])=>!get(id).value||get(id).value===r[k]));
+  const pages=Math.max(1,Math.ceil(filtered.length/50));
+  logPage=Math.min(logPage,pages-1);
+  get('back').disabled=logPage===0;
+  get('more').disabled=logPage===pages-1;
+  get('page-info').textContent=(logPage+1)+' / '+pages+' 页 · '+filtered.length+' 条';
+  get('log-note').textContent=retention?'保留 '+retention+' 天，最多 5000 条。按本机时间筛选，点击行查看详情。不记录消息、回复或密钥值。':'已关闭日志记录。';
+  return filtered.slice(logPage*50,logPage*50+50);
+}
+function requestDetails(r) {
+  const fields={'请求 ID':r.requestId,时间:stamp(r.at),模型:r.model,密钥:keyLabel(r.keyId),接口:r.endpoint,
+    状态:'HTTP '+r.status,处理阶段:r.source,流式:r.streaming?'是':'否',排队:unit(r.queueMs),
+    首Token:unit(r.ttft),总耗时:unit(r.duration),输出速度:unit(r.tps,' tok/s'),输入:r.input,输出:r.output,
+    缓存命中:r.cached,命中率:r.cached==null?'—':cacheRate(r.cached,r.input),重试:r.retries,
+    说明:r.reason==='stream_ended'?'上游流提前结束':r.reason??({400:'检查参数与模型能力',401:'请检查认证',413:'请求体过大',429:'请求受限',499:'客户端断开',502:'上游或转发异常',504:'上游超时'})[r.status]};
+  drawer('请求详情',fields).append(actionButton('复制诊断信息',e=>copy(JSON.stringify(fields,null,2),e.currentTarget),'secondary'));
+}
+function download(name,rows) {
+  const encode=x=>'"'+String(x??'').replace(/^([\s]*[=+@-])/,"'$1").replaceAll('"','""')+'"';
+  const url=URL.createObjectURL(new Blob(['\uFEFF'+rows.map(r=>r.map(encode).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
+  const a=element('a'); a.href=url; a.download=name+'.csv'; a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),3000);
+}
+get('export-log').onclick=()=>{
+  const columns=['requestId','at','model','keyId','endpoint','status','source','duration','queueMs','ttft','tps','input','output','cached','retries','streaming'];
+  download('requests',[columns,...filtered.map(r=>columns.map(k=>k==='at'?new Date(r.at).toISOString():r[k]))]);
+};
+get('export-usage').onclick=()=>download('usage',[...get('breakdown').closest('table').rows].map(row=>[...row.cells].map(c=>c.textContent)));
+
+// These labels describe the manual checks in docs/guide.md, not a live probe.
+function capabilities(m) {
+  const id=m.aliasOf??m.id;
+  const media=m.multimodalInputs??[];
+  const type=m.type??'text-generation';
+  const chat=type==='text-generation';
+  const seed=/^Doubao-Seed-2\.1-(pro|lite|pro-thinking)$/i.test(id);
+  const flash=id==='DeepSeek-V4.1-Flash';
+  const vector=id==='doubao-embedding-vision';
+  const edit=/^Doubao-Seedream-5\.0-(pro|lite)$/i.test(id);
+  return [
+    ['文本',chat?(seed||flash||id==='DeepSeek-V4-Pro'?2:1):0],['视觉',vector||flash?2:chat&&media.includes('image')?1:0],
+    ['视频',flash||seed&&id.endsWith('lite')?3:seed||vector?2:media.includes('video')?1:0],
+    ['音频',seed?id.endsWith('lite')?2:3:media.includes('audio')?1:0],
+    ['工具调用',chat&&m.toolCall?(seed||flash||id==='DeepSeek-V4-Pro'?2:1):0],
+    ['思考',m.reasoningEfforts?.length||typeof m.reasoningEnabledByDefault==='boolean'?1:0],
+    ['结构化输出',chat&&m.structuredOutput?1:0],['向量',type==='embeddings'?(vector||id==='Doubao-embedding'?2:1):0],
+    ['重排',type==='reranking'?1:0],['生图',edit?2:type==='vision'?1:0],['图片编辑',edit?2:0]
+  ];
+}
+function chip([label,status]) {
+  const el=element('span',label);
+  el.className='badge cap c'+status;
+  el.title=['未确认','平台登记','实测可用','实测异常'][status];
+  return el;
+}
+function modelDetails(model) {
+  const rows=logs.filter(r=>r.model===model.id);
+  const el=drawer(model.id,{'接口':({vision:'Images',reranking:'Rerank',embeddings:'Embeddings'})[model.type]??'OpenAI / Anthropic / Gemini',
+    上下文:model.context,最大输出:model.output,向量维度:model.dimensions,最近状态:rows.length?'HTTP '+rows[0].status:'—',
+    平均首字延迟:unit(average(rows,'ttft')),平均输出速度:unit(average(rows,'tps'),' tok/s'),明细样本:rows.length});
+  el.append(element('h3','模型能力'),...capabilities(model).map(chip),element('p','绿色为历史实测可用，黄色为平台登记，橙色为实测异常，灰色为未确认。性能来自保留的请求明细。'));
+  el.append(actionButton('复制模型 ID',e=>copy(model.id,e.currentTarget,'复制模型 ID'),'secondary'));
+}
+const settingFields={
+  limit:['最大并发',1,1024],queue:['等待队列长度',0,4096],body:['请求体上限 · MiB',1,256],
+  timeout:['上游空闲超时 · 秒',5,3600],retries:['429 重试次数',0,6],retention:['日志保留天数',0,365],
+  watermark:['生图默认显示水印'],autoKeys:['自动创建学校模型密钥']
+};
+for(const [name,[title,min,max]] of Object.entries(settingFields)) {
+  const label=element('label',title);
+  const input=element('input');
+  input.name=name;
+  if(max) Object.assign(input,{type:'number',min,max,required:true});
+  else input.type='checkbox';
+  label.append(input);
+  get('settings-fields').append(label);
+}
+async function loadSettings() {
+  const values=await call('/admin/settings');
+  for(const name of Object.keys(settingFields)) {
+    const field=get('runtime-form').elements[name];
+    field[field.type==='checkbox'?'checked':'value']=values[name];
+  }
+  get('aliases').value=Object.entries(values.aliases).map(([k,v])=>k+' = '+v).join('\n');
+}
+get('runtime-form').onsubmit=e=>{
+  e.preventDefault();
+  const form=e.currentTarget;
+  void run(async()=>{
+    const aliases=Object.create(null);
+    for(const line of get('aliases').value.split('\n').filter(s=>s.trim())) {
+      const [name,target,...other]=line.split('=').map(s=>s.trim());
+      if (!name||!target||other.length||Object.hasOwn(aliases,name)) throw Error('每行使用唯一的别名 = 原始模型 ID');
+      if(catalog.some(m=>m.id===name&&!m.aliasOf)) throw Error('别名不能占用原模型名称');
+      aliases[name]=target;
+    }
+    const values={aliases};
+    for(const name of Object.keys(settingFields)){
+      const f=form.elements[name];
+      values[name]=f.type==='checkbox'?f.checked:f.valueAsNumber;
+    }
+    if(values.retention<retention && !confirm('缩短保留期会删除超期日志，确认保存？')) return;
+    await call('/admin/settings',values);
+    await showUsage();
+    if(ready) renderModels((await call('/admin/models')).models);
+    feedback('运行参数已应用');
+  });
+};
+function updateSession(state) {
+  const account=state.identity?.account;
+  numbers('auth-overview',{'学校账号':account?String(account).slice(0,1)+'***'+String(account).slice(-2):'—',
+    '工作空间':state.workspace,'通行密钥':state.passkeyRegistered?state.passkeyLabel:'未登记',
+    '上次成功续期':stamp(state.renewedAt),'预计检查':stamp(state.nextCheck),
+    '最近续期失败':state.renewalError?stamp(state.renewalError.at)+' · '+state.renewalError.message:'—'});
+  get('renew-now').disabled=mode==='demo'||state.authPending||state.state==='stopped';
+  get('overview-version').textContent='v'+state.version;
+  get('version').textContent='WUSTSwitch · v'+state.version;
+  get('version').dataset.version=state.version;
+}
+get('renew-now').onclick=()=>run(async()=>{
+  const {ok}=await call('/admin/renew',{});
+  const state=await call('/admin/status');
+  setStatus(state);
+  feedback(ok?'学校会话已续期':state.lastError?.message??'暂未续期，请检查验证任务或等待 30 秒后重试',!ok);
+});
+get('check-release').onclick=()=>run(async()=>{
+  const {tag}=await call('/admin/version');
+  const newer=tag.replace(/^v/,'').localeCompare(get('version').dataset.version,'en',{numeric:true})>0;
+  get('release-link').textContent=(newer?'有可用更新 · ':'最新发布 · ')+tag+' ↗';
+});
+
+function clientTemplate() {
+  const model=get('client-model').value||'MODEL_ID';
+  const url=apiBase+'/v1', json=v=>JSON.stringify(v,null,2);
+  const form=['类型  OpenAI Compatible','API 地址  '+url,'API 密钥  <WS_API_KEY>','模型 ID  '+model];
+  const templates={
+    Codex:['合并到 ~/.codex/config.toml，并设置环境变量 WS_API_KEY。',[
+      'model_provider = "wustswitch"','model = '+json(model),'','[model_providers.wustswitch]',
+      'name = "WUSTSwitch"','base_url = '+json(url),'wire_api = "responses"','env_key = "WS_API_KEY"'
+    ].join('\n')],
+    'Claude Code':['合并到 ~/.claude/settings.json 的 env 中，替换密钥占位符。',json({env:{
+      ANTHROPIC_BASE_URL:apiBase,ANTHROPIC_AUTH_TOKEN:'<WS_API_KEY>',ANTHROPIC_MODEL:model}})],
+    'DeepSeek Harness':['在提供方管理中添加自定义提供方，按字段填写。',['协议  OpenAI Responses',...form.slice(1)].join('\n')],
+    'Hermes Agent':['合并到 ~/.hermes/config.yaml，在 .env 中设置 WS_API_KEY。',[
+      'model:', '  default: '+json(model),'  provider: wustswitch','  base_url: '+json(url),
+      '  api_mode: codex_responses','  key_env: WS_API_KEY','providers:','  wustswitch:',
+      '    base_url: '+json(url),'    api_mode: codex_responses','    key_env: WS_API_KEY','    model: '+json(model)
+    ].join('\n')],
+    'Cherry Studio':['在模型服务中添加 OpenAI 兼容服务，按字段填写。',form.join('\n')],
+    OpenClaw:['合并到 openclaw.json，替换密钥占位符。',json({models:{mode:'merge',providers:{
+      wustswitch:{baseUrl:url,apiKey:'<WS_API_KEY>',api:'openai-responses',models:[{id:model,name:model}]}
+    }},agents:{defaults:{model:{primary:'wustswitch/'+model}}}})]
+  };
+  const [hint,code]=templates[get('client').value];
+  get('client-help').textContent=hint+' 模板不含真实密钥。';
+  get('client-code').textContent=code;
+}
+get('client').onchange=get('client-model').onchange=clientTemplate;
+get('copy-client').onclick=e=>copy(get('client-code').textContent,e.currentTarget,'复制配置');

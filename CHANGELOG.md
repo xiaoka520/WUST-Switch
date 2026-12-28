@@ -1,9 +1,30 @@
 # 更新日志
 
-## 未发布
+## v1.2.1 · 2026-12-28
 
-- 新增 [图片向量与图文融合](docs/guide.md#图片向量)，支持单层输入、批量样本和 `/v1/embeddings/multimodal`，模型目录标注图片输入能力。
+本次更新重做了 WebUI，新增图片编辑和多模态向量接口，并改善了工具调用中截图与结果的回传。原有 API 地址和密钥可继续使用。
 
+### 模型接口
+
+- 新增 `POST /v1/images/edits`，支持 Seedream 单图编辑、多图融合、文件上传和 JSON 请求。暂不支持局部蒙版。
+- `/v1/embeddings` 支持批量图片、图文融合及 MP4 视频向量。新增 `/v1/embeddings/multimodal`，可通过 `data.embedding` 读取单条向量。
+- 改进 Responses 对工具结果数组和截图的处理，校正模型目录中的音频、视频和图片能力标注。
+
+### WebUI 与网关管理
+
+- 概览增加实时 RPM、TPM、首 Token 延迟和输出速度。用量统计支持按密钥、模型和接口查看趋势、缓存命中率及 P95、P99 延迟。
+- 请求日志支持筛选、查看诊断详情和导出 CSV。可用响应头 `X-Request-ID` 定位请求。
+- 统一管理默认密钥和附加密钥，支持改名、暂停、恢复和轮换。新密钥不含下划线，轮换后旧值立即失效。
+- 支持在线修改并发、队列、超时、重试、模型别名等设置，可查看学校续期记录、手动续期及检查版本。
+- 新增 Codex、Claude Code、DeepSeek Harness、Hermes Agent、Cherry Studio 和 OpenClaw 的配置示例。
+
+### 升级须知
+
+- 默认并发从 4 提高到 32。已显式设置的并发值继续生效。
+- 请求明细默认保存在本地，保留 7 天、最多 5000 条，不记录聊天正文、工具参数或密钥值。可在「网关设置」将保留天数设为 0，关闭并清空明细。
+- Docker 用户更新源码后，在项目目录执行 `docker compose up -d --build`，保留原有数据卷和凭据卷。
+
+[使用指南](https://github.com/xiaoka520/WUST-Switch/blob/v1.2.1/docs/guide.md) · [完整变更](https://github.com/xiaoka520/WUST-Switch/compare/v1.2.0...v1.2.1)
 
 ## v1.2.0 · 2026-12-18
 

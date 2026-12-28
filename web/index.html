@@ -137,6 +137,11 @@
                 <p id="available-note"></p>
               </a>
             </div>
+            <section class="card">
+              <div class="section-head"><h2>实时运行</h2><div><small id="uptime"></small> · <a id="overview-version" href="#settings"></a></div></div>
+              <div id="live" class="numbers"></div>
+              <div class="plots"><div id="last-day"></div><div id="active-plot"></div></div>
+            </section>
             <div class="split">
               <section class="card">
                 <div class="section-head">
@@ -180,6 +185,8 @@
                 <option value="text-generation">对话</option>
                 <option value="image">图片输入</option>
                 <option value="video">视频输入</option>
+                <option value="audio">音频输入</option><option value="tools">工具调用</option>
+                <option value="edit">图片编辑</option><option value="multi">多模态向量</option>
                 <option value="thinking">思考</option>
                 <option value="vision">图像生成</option>
                 <option value="embeddings">向量</option>
@@ -193,7 +200,7 @@
                   <tr>
                     <th scope="col">模型</th>
                     <th scope="col">思考档位</th>
-                    <th scope="col">多模态</th>
+                    <th scope="col">模型能力</th>
                     <th scope="col">上下文</th>
                     <th scope="col">最大输出</th>
                   </tr>
@@ -205,18 +212,23 @@
                 </tbody>
               </table>
             </div>
-            <p id="catalog-note" hidden>多模态能力根据 HiAgent 登记信息和实际验证标注。推理需要对应的 WS- 模型密钥。</p>
+            <p id="catalog-note" hidden>点击模型名查看能力和性能。绿色表示实测通过，黄色表示平台登记，橙色表示实测异常，灰色表示未确认。</p>
           </section>
           <section id="log" class="page card" hidden>
             <div class="section-head">
-              <h2>最近 100 次请求</h2>
+              <h2>请求明细</h2>
               <select id="filter" aria-label="请求状态">
                 <option value="">全部状态</option>
                 <option value="failed">仅失败</option>
                 <option value="ok">仅成功</option>
               </select>
             </div>
-            <p>记录本次启动后已结束的模型请求，不保存输入内容和回复。流中断会标为失败。</p>
+            <div class="tools">
+              <select id="log-model" aria-label="模型"></select><select id="log-key" aria-label="密钥"></select>
+              <select id="log-endpoint" aria-label="接口"></select>
+              <input id="since" aria-label="开始时间" type="datetime-local"><input id="until" aria-label="结束时间" type="datetime-local">
+              <button id="export-log" class="secondary">导出 CSV</button>
+            </div><p id="log-note"></p>
             <div class="table-scroll">
               <table>
                 <thead>
@@ -232,6 +244,7 @@
                 <tbody id="history"></tbody>
               </table>
             </div>
+            <div class="tools"><button id="back" class="secondary">上一页</button><span id="page-info"></span><button id="more" class="secondary">下一页</button></div>
           </section>
           <section id="chart" class="page" hidden>
             <section class="card">
@@ -239,7 +252,7 @@
                 <h2>用量趋势</h2>
                 <div class="trend-options">
                   <select id="period" aria-label="统计周期">
-                    <option value="7">近 7 天</option><option value="14">近 14 天</option><option value="30" selected>近 30 天</option>
+                    <option value="today">今日</option><option value="yesterday">昨日</option><option value="custom">自定义</option><option value="7">近 7 天</option><option value="14">近 14 天</option><option value="30" selected>近 30 天</option>
                   </select>
                   <select id="dimension" aria-label="分组方式">
                     <option value="key">按 API 密钥</option><option value="model">按模型</option><option value="endpoint">按调用类型</option>
@@ -247,6 +260,11 @@
                   <button type="button" class="secondary" id="reload-usage">更新</button>
                 </div>
               </div>
+              <div class="tools"><span id="date-range" hidden><input type="date" aria-label="起始日期" id="from-day"> 至 <input type="date" aria-label="结束日期" id="to-day"></span>
+              <select id="granularity" aria-label="粒度"><option value="day">按天</option><option value="hour">按小时</option></select>
+              <select id="focus-key" aria-label="按密钥筛选"></select>
+              <button class="secondary" id="export-usage">导出统计</button></div>
+              <p id="scope-note"></p>
               <div id="trend-metrics"></div>
               <div id="plot">
                 <div id="scale"></div>
@@ -265,6 +283,9 @@
                 </table>
               </div>
               <p class="endpoint-note">按北京时间统计，含今天。每日明细从升级后开始记录，保留 30 天。悬停或点按柱形查看当天明细。</p>
+            </section>
+            <section class="card"><h2>性能与分布</h2><p>按所选日期内保留的请求明细计算，时间为北京时间。延迟单位为毫秒。</p>
+              <div class="numbers" id="latencies"></div><div class="plots" id="perf"></div>
             </section>
             <section class="card" id="usage" hidden>
               <div class="section-head">
@@ -298,6 +319,11 @@
             </section>
           </section>
           <section id="code" class="page" hidden>
+            <section class="card"><div class="section-head"><h2>客户端配置</h2><button class="secondary" id="copy-client">复制配置</button></div>
+              <div class="tools"><select id="client" aria-label="客户端"><option>Codex</option><option>Claude Code</option><option>DeepSeek Harness</option><option>Hermes Agent</option><option>Cherry Studio</option><option>OpenClaw</option></select>
+              <select id="client-model" aria-label="客户端模型"></select></div>
+              <p id="client-help"></p><pre id="client-code"></pre>
+            </section>
             <section class="card API">
               <div class="section-head">
                 <div>
@@ -330,6 +356,7 @@
                   <option value="embeddings/multimodal">多模态向量</option>
                   <option value="rerank">Rerank</option>
                   <option value="images/generations">Images</option>
+                  <option value="images/edits">图片编辑</option>
                 </select>
                 <select aria-label="示例模型" id="sample-model"></select>
               </div>
@@ -357,11 +384,12 @@
                   ><button id="copy-key" type="button" class="secondary">复制密钥</button>
                 </div>
               </div>
+              <p>累计用量包含升级前仍保留的每日统计。旧密钥没有创建时间时显示 —。点击用量查看明细。</p>
               <div class="table-scroll">
                 <table id="key-table">
-                  <thead><tr><th>名称</th><th>标识</th><th>操作</th></tr></thead>
+                  <thead><tr><th>密钥</th><th>状态</th><th>创建时间</th><th>最近使用</th><th>请求 / Token</th><th>操作</th></tr></thead>
                   <tbody>
-                    <tr><td>默认密钥</td><td>main</td><td><button id="generate-key" type="button">生成网关 API 密钥</button></td></tr>
+                    <tr id="main-key"><td colspan="6"><button id="generate-key" type="button">生成网关 API 密钥</button></td></tr>
                   </tbody>
                   <tbody id="key-list"></tbody>
                 </table>
@@ -369,6 +397,7 @@
             </section>
           </section>
           <section id="shield" class="page" hidden>
+            <section class="card"><div class="section-head"><h2>会话与续期</h2><button id="renew-now" class="secondary">立即续期</button></div><div id="auth-overview" class="numbers"></div></section>
             <div class="card">
               <h2>学校会话</h2>
               <div id="school-controls" hidden>
@@ -464,6 +493,14 @@
             </div>
           </section>
           <section id="settings" class="page" hidden>
+            <section class="card"><div class="section-head"><h2>运行参数</h2><button type="submit" form="runtime-form">保存并应用</button></div>
+              <p>保存后对新请求生效。面板覆盖的选项优先于环境变量。日志仅保存诊断元数据，最多 5000 条，设为 0 可关闭并清除明细。</p>
+              <form id="runtime-form"><div id="settings-fields"></div>
+                <label>模型别名 · 每行填写 别名 = 原始模型 ID<textarea id="aliases" rows="4" placeholder="flash = DeepSeek-V4.1-Flash"></textarea></label>
+              </form>
+            </section>
+            <section class="card"><div class="section-head"><h2 id="version">版本</h2><button class="secondary" id="check-release">检查更新</button></div>
+              <a href="https://github.com/xiaoka520/WUST-Switch/releases" target="_blank" rel="noreferrer" id="release-link">查看 GitHub 发布记录 ↗</a></section>
             <div class="card">
               <h2>面板访问</h2>
               <p>Web UI 地址 &nbsp; <code id="address"></code></p>
@@ -500,5 +537,6 @@
       </main>
     </div>
     <p id="feedback" role="status"></p>
+  <dialog id="drawer"><div class="section-head"><h2 id="drawer-title"></h2><button class="secondary" id="close-drawer">关闭</button></div><div id="drawer-content"></div></dialog>
   </body>
 </html>

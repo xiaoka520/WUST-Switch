@@ -19,13 +19,13 @@ const modes = {'3': '短信验证码', '4': '企业微信验证码', '10': '安�
 const codeNames = {'3': 'reAuthDynamicCodeType', '4': 'reAuthWChatDynamicCodeType'};
 const inferencePaths = new Set(['/api/aigw/v1/chat/completions', '/api/aigw/v1/responses', '/api/aigw/v1/embeddings', '/api/aigw/v1/rerank', '/api/aigw/v1/images/generations']);
 
-function inferenceTimeout() {
+function inferenceTimeout(seconds = 120) {
   const controller = new AbortController();
   let timer;
   const stop = () => clearTimeout(timer);
   const refresh = () => {
     stop();
-    timer = setTimeout(() => controller.abort(new DOMException('HiAgent 推理超过等待时间', 'TimeoutError')), 120_000).unref();
+    timer = setTimeout(() => controller.abort(new DOMException('HiAgent 推理超过等待时间', 'TimeoutError')), seconds * 1000).unref();
   };
   refresh();
   return {signal: controller.signal, refresh, stop};
@@ -186,7 +186,9 @@ export class SchoolSession {
   async publicState() {
     await this.ready;
     this.#expire();
-    return {state: this.status, identity: this.#identity, layers: {...this.#layers}, lastError: this.#lastError,
+    return {workspace: process.env.WS_WORKSPACE_ID || this.#workspace, renewedAt:this.renewedAt,
+      nextCheck:this.status === 'stopped' ? undefined : this.nextCheck, renewalError:this.renewalError,
+      state: this.status, identity: this.#identity, layers: {...this.#layers}, lastError: this.#lastError,
       authPending: Boolean(this.#pending || this.#registration || this.#working || this.#renewal),
       otpConfigured: this.#matches(this.#identity, this.#otp?.identity), passkeyRegistered: this.#hasPasskey,
       passkeyNeedsRegistration: Boolean(this.#credential && !this.#hasPasskey),
@@ -465,6 +467,7 @@ export class SchoolSession {
       await this.#store.save(this.cookieFile, {cookies: pending.jar.serializeSync(), workspace, identity});
       // Identity is persisted before dropping old credentials. An interrupted cleanup
       // remains safe because restore and every assertion check the same binding.
+      if (!this.#matches(identity, this.#identity)) this.renewedAt = this.renewalError = undefined;
       this.#identity = identity;
       if (this.#credential?.identity && !this.#matches(identity, this.#credential.identity)) {
         this.#credential = undefined;
@@ -735,7 +738,8 @@ export class SchoolSession {
     if (modelKey && (!inferencePaths.has(url.pathname) || url.search || !workspace)) {
       throw new HttpError(400, '模型密钥只能用于当前空间的推理接口');
     }
-    const timeout = stream || modelKey ? inferenceTimeout() : undefined;
+    if (signal && modelKey) signal.wsUpstream = true;
+    const timeout = stream || modelKey ? inferenceTimeout(this.settings?.timeout) : undefined;
     const options = {signal, stream, timeoutSignal: timeout?.signal, modelKey, workspace};
     let readingStream = false;
     try {
@@ -821,7 +825,11 @@ export class SchoolSession {
       this.#expire();
       if (!this.#pending) this.status = this.#lastError?.kind === 'interaction_required' ? 'interaction_required' : 'unavailable';
       return false;
-    })().finally(() => { clearTimeout(timer); this.#renewal = undefined; this.#controller = undefined; });
+    })().then(ok => {
+      if (ok) this.renewedAt = Date.now();
+      else this.renewalError = this.#lastError ?? {at:Date.now(),message:'需要继续验证'};
+      return ok;
+    }).finally(() => { clearTimeout(timer); this.#renewal = undefined; this.#controller = undefined; });
     return this.#renewal;
   }
 

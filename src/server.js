@@ -1,4 +1,4 @@
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -6,14 +6,30 @@ import { ResponseCache } from './runtime.js';
 import { documents, estimate } from './content.js';
 import { errorBody, HttpError, modelList, normalize, output } from './protocol.js';
 
+const {version} = JSON.parse(await readFile(new URL('../package.json',import.meta.url),'utf8'));
+let releaseCheck;
+async function latestVersion() {
+  if (releaseCheck?.expires > Date.now()) return releaseCheck;
+  try {
+    const res = await fetch('https://api.github.com/repos/xiaoka520/WUST-Switch/releases/latest',
+      {signal:AbortSignal.timeout(6000),headers:{'User-Agent':'WUSTSwitch'}});
+    if (res.ok) {
+      const tag = (await res.json()).tag_name;
+      if (/^v?\d+\.\d+\.\d+$/.test(tag)) return releaseCheck = {tag,expires:Date.now()+3600000};
+    }
+  } catch {}
+  throw new HttpError(503,'暂时无法读取 GitHub Release，请稍后再试');
+}
+
 const pages = new Map([
   ['/', ['index.html', 'text/html']],
   ['/style.css', ['style.css', 'text/css']],
+  ['/insights.js', ['insights.js', 'text/javascript']],
   ['/panel.js', ['panel.js', 'text/javascript']]
 ]);
 const openAIModels = new Set(['/v1/models', '/openai/v1/models']);
 const openAIChat = new Set(['/v1/chat/completions', '/openai/v1/chat/completions']);
-const nativePath = /^\/(?:openai\/)?v1\/(responses|embeddings(?:\/multimodal)?|rerank|images\/generations)$/;
+const nativePath = /^\/(?:openai\/)?v1\/(responses|embeddings(?:\/multimodal)?|rerank|images\/(?:generations|edits))$/;
 const loopbackHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
 const loopbackAddresses = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
@@ -26,8 +42,10 @@ function hash(value) {
   return createHash('sha256').update(value).digest();
 }
 
-async function readBody(request, limitMiB = 8) {
-  if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+async function readBody(request, limitMiB = 8, edit = false) {
+  const type = request.headers['content-type'] ?? '';
+  const multipart = edit && /^multipart\/form-data;/i.test(type);
+  if (!multipart && !/^application\/json(?:;|$)/i.test(type)) {
     throw new HttpError(400, '请求体须为 application/json');
   }
   const limit = limitMiB * 1024 * 1024;
@@ -40,6 +58,32 @@ async function readBody(request, limitMiB = 8) {
       throw new HttpError(413, `请求体超过 ${limitMiB} MiB，请减少图片或历史消息`);
     }
     chunks.push(chunk);
+  }
+  if (multipart) {
+    let form;
+    try {
+      form = await new Response(Buffer.concat(chunks), {headers: {'Content-Type': type}}).formData();
+    } catch { throw new HttpError(400, '图片表单格式无效'); }
+    const body = Object.create(null);
+    const images = [];
+    for (const [name, value] of form) {
+      if (name === 'image' || name === 'image[]') {
+        if (typeof value === 'string') images.push(value);
+        else {
+          const bytes = Buffer.from(await value.arrayBuffer());
+          const mime = bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 ? 'jpeg' :
+            bytes.subarray(0,8).toString('hex') === '89504e470d0a1a0a' ? 'png' :
+            bytes.toString('ascii',0,4) === 'RIFF' && bytes.toString('ascii',8,12) === 'WEBP' ? 'webp' : null;
+          if (!mime) throw new HttpError(400, '参考图须为 JPEG、PNG 或 WebP');
+          images.push('data:image/' + mime + ';base64,' + bytes.toString('base64'));
+        }
+      } else {
+        if (typeof value !== 'string' || Object.hasOwn(body, name)) throw new HttpError(400, '仅 image 可重复或上传文件');
+        body[name] = name === 'n' ? Number(value) : ['stream','watermark'].includes(name) &&
+          ['true','false'].includes(value) ? value === 'true' : value;
+      }
+    }
+    return {...body, image: images};
   }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
   catch { throw new HttpError(400, 'JSON 请求体无效'); }
@@ -130,8 +174,8 @@ function formatError(response, format, status, message) {
 export function gateway({agent, usage, schoolSession, key, keys, adminToken, label, listener = 'api', apiOrigin, apiPublicPort,
   webAccess, setWebAccess}) {
   const cache = new ResponseCache();
-  const maxBodyMiB = Number(process.env.WS_MAX_BODY_MIB || 256);
-  if (!Number.isSafeInteger(maxBodyMiB) || maxBodyMiB < 1 || maxBodyMiB > 256) {
+  const defaultSize = Number(process.env.WS_MAX_BODY_MIB || 256);
+  if (!Number.isSafeInteger(defaultSize) || defaultSize < 1 || defaultSize > 256) {
     throw new Error('WS_MAX_BODY_MIB 必须是 1 到 256 的整数');
   }
   const upstream = schoolSession;
@@ -143,7 +187,10 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
     let format = 'openai';
     const started = Date.now();
     let keyId = 'main', release, measuredModel, counts, failed, endpoint, reason;
-    let inferenceStart, firstDelta, lastDelta;
+    const maxBodyMiB = usage?.settings?.body ?? defaultSize;
+    const requestId = randomUUID();
+    response.setHeader('X-Request-ID',requestId);
+    let inferenceStart, firstDelta, lastDelta, queueMs = 0, streaming = false;
     function markDelta() {
       lastDelta = performance.now();
       firstDelta ??= lastDelta;
@@ -157,7 +204,9 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
     }
     async function begin() {
       if (!usage) return;
+      const before = performance.now();
       release = await usage.enter(signal);
+      queueMs = Math.round(performance.now()-before);
     }
     function measure(model) {
       if (usage && typeof model === 'string' && model.length <= 256) measuredModel = model;
@@ -165,6 +214,7 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
     const controller = new AbortController();
     response.on('close', () => { if (!response.writableFinished) controller.abort(); });
     const signal = controller.signal;
+    signal.wsRetries = usage?.settings?.retries;
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Referrer-Policy', 'no-referrer');
@@ -220,14 +270,36 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
         response.setHeader('Set-Cookie', 'ws_admin=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/admin');
         return json(response, 200, {});
       }
+      if (path === '/admin/version' && method === 'GET' && adminHash) return json(response,200,await latestVersion());
+      if (path === '/admin/renew' && method === 'POST' && adminHash && schoolSession) {
+        await readBody(request);
+        const ok = await schoolSession.renew();
+        return json(response,200,{ok});
+      }
+      if (path === '/admin/settings' && adminHash && usage?.settings) {
+        if (method === 'POST') {
+          const patch = await readBody(request);
+          await usage.configure(patch);
+          agent.checkedAt = 0;
+        }
+        if (['GET','POST'].includes(method)) return json(response,200,usage.settings);
+      }
+      if (method === 'GET' && path === '/admin/logs' && adminHash && usage?.logs) {
+        const items = usage.logs();
+        const cursor = url.searchParams.get('after');
+        const offset = cursor ? items.findIndex(r=>r.requestId===cursor) : -1;
+        return json(response,200,{items:offset<0?items:items.slice(0,offset),append:offset>=0,
+          count:items.length,keys:await keys.list(),retention:usage.settings.retention});
+      }
       if (method === 'GET' && path === '/admin/usage/daily' && usage) {
         return json(response, 200, {days: usage.history(), keys: await keys?.list?.() ?? []});
       }
       if (method === 'GET' && path === '/admin/usage' && usage) return json(response, 200, usage.status());
       if (path === '/admin/keys' && keys?.list) {
-        if (method === 'GET') return json(response, 200, await keys.list());
+        if (method === 'GET') return json(response, 200, (await keys.list()).map(k=>({...k,...usage?.keyStats?.(k.id)})));
         if (method === 'POST') {
           const data = await readBody(request);
+          if (data?.action && adminHash) return json(response,200,await keys.change(data));
           if (data?.revoke) { await keys.revoke(data.revoke); return json(response, 200, {}); }
           if (schoolSession && schoolSession.status !== 'ready') throw new HttpError(403, '请先登录学校');
           return json(response, 200, await keys.add(data?.name));
@@ -236,7 +308,7 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
       if (method === 'GET' && path === '/admin/status') {
         const current = await schoolSession?.publicState() ?? {state: upstream?.status ?? 'ready'};
         return json(response, 200, {mode: upstream ? 'hiagent' : 'demo', ...current,
-          passkeyLabel: upstream ? label : null, apiKeyCreated: Boolean(expected), checkedAt: agent.checkedAt ?? null,
+          passkeyLabel: upstream ? label : null, version, apiKeyCreated: Boolean(expected) || Boolean((await keys?.list?.())?.some(k=>k.id==='main')), checkedAt: agent.checkedAt ?? null,
           webAccess: webAccess?.()});
       }
       if (method === 'POST' && path === '/admin/web-access' && adminHash && setWebAccess) {
@@ -306,8 +378,9 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
         format = native[1] === 'responses' ? 'responses' : 'openai';
         if (!agent.native) throw new HttpError(400, '演示模式不支持原生推理接口');
         await begin();
-        const body = await readBody(request, maxBodyMiB);
         endpoint = native[1];
+        const body = await readBody(request, maxBodyMiB, endpoint === 'images/edits');
+        streaming = body?.stream === true;
         measure(body?.model);
         if (native[1] === 'responses') await documents(body);
         const owner = native[1] === 'responses' && body?.store === true ? await scope() : null;
@@ -343,6 +416,7 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
         endpoint = match ? match[2] : format === 'anthropic' ? 'messages' : 'chat/completions';
         measure(routeModel ?? body?.model);
         const input = normalize(format, await documents(body), routeModel, routeStream);
+        streaming = input.stream;
         inferenceStart = performance.now();
         if (format === 'openai' && (body.n > 1 || body.logprobs || body.top_logprobs != null)) {
           if (!agent.candidates) throw new HttpError(400, '演示模式不支持候选输出');
@@ -401,7 +475,14 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
       if (signal.aborted || response.destroyed) return response.destroy();
       const status = error instanceof HttpError ? error.status : 502;
       failed = status;
-      if (error instanceof HttpError && error.message.includes('流提前结束')) reason = 'stream_ended';
+      if (error instanceof HttpError) {
+        // Persist only fixed diagnostics, never upstream text or parameter values.
+        reason = ['流提前结束','可用额度不足','并发请求超限','每分钟 Token 数超限','每分钟请求数超限',
+          '上下文超限','请求体超过','请检查工具定义','请检查思考设置','当前模型不支持音频输入',
+          '当前上游账号未开通联网搜索','模型密钥','请检查结构化输出设置','模型与接口不匹配']
+          .find(label=>error.message.includes(label));
+        if (reason === '流提前结束') reason = 'stream_ended';
+      }
       if (process.env.WS_API_TRACE === '1' && !(error instanceof HttpError)) {
         const frames = String(error?.stack ?? '').split('\n').slice(1).flatMap(line => line.match(/\/src\/[a-z-]+\.js:\d+:\d+/g) ?? []);
         const cause = error?.cause?.code;
@@ -413,7 +494,9 @@ export function gateway({agent, usage, schoolSession, key, keys, adminToken, lab
     } finally {
       release?.();
       if (measuredModel) usage.record(measuredModel, signal.aborted ? 499 : failed ?? response.statusCode, counts,
-        {endpoint, keyId, duration: Date.now() - started, reason: signal.aborted ? undefined : reason}, timing());
+        {endpoint, keyId, requestId, queueMs, streaming, retries:signal.wsRetryCount ?? 0,
+          source:signal.aborted ? '客户端' : signal.wsUpstream ? 'HiAgent' : '网关',
+          ttft:firstDelta == null ? null : Math.round(firstDelta-inferenceStart), duration: Date.now() - started, reason: signal.aborted ? undefined : reason}, timing());
     }
   });
 }

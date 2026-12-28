@@ -204,6 +204,7 @@ async function main() {
     const agent = session ? new HiAgent(session) : new DemoAgent();
     const keys = credentials(directory);
     const usage = await runtime(directory);
+    if (session) session.settings = usage.settings;
     const options = {agent, usage, schoolSession: session, keys, adminToken, label, apiOrigin, apiPublicPort};
     const api = gateway({...options, listener: 'api'});
     const webAccess = () => ({host: webPublishHost ?? webHost, source: webPublishHost !== undefined ? 'compose'
@@ -261,7 +262,12 @@ async function main() {
     } catch (error) { close(); throw error; }
     console.log('WUSTSwitch API · ' + apiBase + '\nWUSTSwitch Web UI · ' + webBase);
     if (session) session.ready.then(() => { if (session.status === 'restoring') void session.renew(); }).catch(error => console.error(error.message));
-    const timer = session && setInterval(() => agent.check(), 3 * 60_000);
+    const interval = 3 * 60_000;
+    if (session) session.nextCheck = Date.now() + interval;
+    const timer = session && setInterval(() => {
+      session.nextCheck = Date.now() + interval;
+      void agent.check();
+    }, interval);
     timer?.unref();
     for (const signal of ['SIGINT', 'SIGTERM']) {
       process.once(signal, async () => {
