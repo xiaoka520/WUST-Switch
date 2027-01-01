@@ -82,6 +82,7 @@ function parse(value) {
 
 // Preserve native event order and item IDs, including function argument deltas.
 async function* responseFrames(stream, model) {
+  let received = false;
   for await (const {event, data} of sse(stream)) {
     if (data === '[DONE]') break;
     const frame = parse(data);
@@ -96,10 +97,29 @@ async function* responseFrames(stream, model) {
     if (name === 'response.failed' && frame.response?.error) {
       frame.response.error = {code: 'server_error', message: 'HiAgent 推理失败'};
     }
+    received = true;
     yield {name, data: frame};
     if (['response.completed', 'response.failed', 'response.incomplete', 'response.cancelled'].includes(name)) return;
   }
-  throw new HttpError(502, 'HiAgent Responses 流提前结束');
+  const error = new HttpError(502, 'HiAgent Responses 流提前结束');
+  error.emptyResponsesStream = !received;
+  throw error;
+}
+
+async function* openResponses(send, model, signal, retryable) {
+  // Only the first read is inside the retry boundary. Never replay a delivered event.
+  const {first, frames} = await retryLimited(async () => {
+    const stream = await send();
+    if (!stream?.[Symbol.asyncIterator]) throw new HttpError(502, 'HiAgent 未返回 Responses 事件流');
+    const frames = responseFrames(stream, model);
+    return {first: await frames.next(), frames};
+  }, signal, retryable);
+  try {
+    yield first.value;
+    yield* frames;
+  } finally {
+    await frames.return();
+  }
 }
 
 function usageOf(value) {
@@ -291,8 +311,15 @@ export class HiAgent {
     return {model, options: {signal, retryOnRenewal: true, workspace, modelKey}};
   }
 
-  #infer(endpoint, payload, options) {
-    return retryLimited(() => this.session.request('/api/aigw/v1/' + endpoint, payload, options), options.signal);
+  #infer(endpoint, payload, options, publicModel) {
+    const send = () => this.session.request('/api/aigw/v1/' + endpoint, payload, options);
+    const retryable = endpoint === 'chat/completions' || (endpoint === 'responses' &&
+      !payload.store && !payload.background && !payload.conversation && !payload.prompt &&
+      (!payload.tools || (Array.isArray(payload.tools) && payload.tools.every(t => t?.type === 'function'))));
+    if (endpoint === 'responses' && options.stream) {
+      return openResponses(send, publicModel, options.signal, retryable);
+    }
+    return retryLimited(send, options.signal, retryable);
   }
 
   async native(endpoint, body, signal) {
@@ -343,11 +370,8 @@ export class HiAgent {
       payload.store ??= false;
       if (Array.isArray(payload.input)) payload.input = responseInput(payload.input);
     }
-    const result = await this.#infer(endpoint, payload, {...options, stream: !!body.stream});
-    if (body.stream) {
-      if (!result?.[Symbol.asyncIterator]) throw new HttpError(502, 'HiAgent 未返回 Responses 事件流');
-      return responseFrames(result, body.model);
-    }
+    const result = await this.#infer(endpoint, payload, {...options, stream: !!body.stream}, body.model);
+    if (body.stream) return result;
     if (result?.error || (vector ? !Array.isArray(result?.data) : result?.object !== 'response')) {
       throw new HttpError(502, 'HiAgent 返回的推理结果格式异常');
     }

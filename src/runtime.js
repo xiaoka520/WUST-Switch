@@ -245,17 +245,22 @@ export async function runtime(directory) {
   };
 }
 
-// Only retry an explicit upstream rejection, before any inference data has been delivered.
-export async function retryLimited(send, signal) {
+// Share one retry budget across rate limits and pre-output failures.
+export async function retryLimited(send, signal, retryBeforeOutput = false) {
+  let recoveredOnce = false;
   for (let i = 0;; i++) {
+    signal?.throwIfAborted();
     try { return await send(); }
     catch (e) {
-      if (e.status !== 429 || i >= (signal?.wsRetries ?? 2) || e.message.includes('额度不足')) throw e;
+      if (signal?.aborted || i >= (signal?.wsRetries ?? 2)) throw e;
+      if (retryBeforeOutput && !recoveredOnce && (e.upstreamTimeout || e.emptyResponsesStream)) {
+        recoveredOnce = true;
+      } else if (e.status !== 429 || e.message.includes('额度不足')) throw e;
       const seconds = e.retryAfter == null ? 2 ** i :
         /^\d+$/.test(e.retryAfter) ? Number(e.retryAfter) : (Date.parse(e.retryAfter) - Date.now()) / 1000;
       if (!Number.isFinite(seconds) || seconds > 15) throw e;
-      if (signal) signal.wsRetryCount = i + 1;
       await wait(Math.max(1, seconds) * 1000, null, {signal});
+      if (signal) signal.wsRetryCount = i + 1;
     }
   }
 }

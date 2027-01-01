@@ -1342,7 +1342,7 @@ function modelDetails(model) {
 }
 const settingFields={
   limit:['最大并发',1,1024],queue:['等待队列长度',0,4096],body:['请求体上限 · MiB',1,256],
-  timeout:['上游空闲超时 · 秒',5,3600],retries:['429 重试次数',0,6],retention:['日志保留天数',0,365],
+  timeout:['上游空闲超时 · 秒',5,3600],retries:['重试上限（超时或空流最多一次）',0,6],retention:['日志保留天数',0,365],
   watermark:['生图默认显示水印'],autoKeys:['自动创建学校模型密钥']
 };
 for(const [name,[title,min,max]] of Object.entries(settingFields)) {

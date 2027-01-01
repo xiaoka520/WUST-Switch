@@ -766,7 +766,7 @@ export class SchoolSession {
     let response = await send();
     if ([301, 302, 303, 307, 308].includes(response.status) ||
         (!options.modelKey && [401, 403].includes(response.status)) ||
-        (response.status !== 429 && response.headers.get('content-type')?.includes('text/html'))) {
+        (response.status < 500 && response.status !== 429 && response.headers.get('content-type')?.includes('text/html'))) {
       await response.body?.cancel();
       this.#layers.hiagent = 'required';
       this.status = 'restoring';
@@ -781,6 +781,11 @@ export class SchoolSession {
     }
     if (!response.ok) {
       await response.body?.cancel();
+      if (response.status === 504) {
+        const error = new HttpError(504, 'HiAgent 上游网关超时（HTTP 504）');
+        error.upstreamTimeout = true;
+        throw error;
+      }
       if (options.modelKey && [401, 403].includes(response.status)) {
         throw new HttpError(502, 'HiAgent 拒绝模型密钥，请检查当前空间的模型授权');
       }
